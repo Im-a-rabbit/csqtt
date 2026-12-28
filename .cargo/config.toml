@@ -1,0 +1,16 @@
+[alias]
+zb = "zigbuild"
+zig = "exec cargo-zigbuild"
+
+[build]
+target = "x86_64-unknown-linux-musl"
+
+[target.x86_64-unknown-linux-musl]
+# rustflags = ["-C", "link-self-contained=no"]
+linker = "rust-lld"
+rustflags = [
+  "-C",
+  "link-self-contained=yes",
+  "-C",
+  "target-feature=+crt-static",
+]
