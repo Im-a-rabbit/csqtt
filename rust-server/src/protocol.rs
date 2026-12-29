@@ -4,7 +4,7 @@ use crate::{
     dataplane::{self, DataplaneConfig, DataplaneLogic},
     lock_unpoison, log_event,
     model::{
-        Database, TrafficCounters, TrafficSnapshot, derive_wrap_key, get_next_ip, is_expired, now,
+        Database, TrafficSnapshot, derive_wrap_key, get_next_ip, is_expired, now,
         resolve_session_ip, secret_eq, secret_tag,
     },
     packet::{PACKET_CAPACITY, PacketBuf, PacketBuffer},
@@ -5222,22 +5222,19 @@ pub async fn flush_traffic(app: &Arc<App>) {
             continue;
         }
         if let Some(password) = db.passwords.get_mut(&session.password) {
-            password.up_bytes = password.up_bytes.saturating_add(up.cast_signed());
-            password.down_bytes = password.down_bytes.saturating_add(down.cast_signed());
-            traffic.passwords.insert(
-                session.password.clone(),
-                TrafficCounters {
-                    up_bytes: password.up_bytes,
-                    down_bytes: password.down_bytes,
-                },
-            );
+            password.traffic_counters.up_bytes =
+                password.traffic_counters.up_bytes.saturating_add(up);
+            password.traffic_counters.down_bytes =
+                password.traffic_counters.down_bytes.saturating_add(down);
+            traffic
+                .passwords
+                .insert(session.password.clone(), password.traffic_counters);
         } else if session.password == db.main_password {
-            db.main_up_bytes = db.main_up_bytes.saturating_add(up.cast_signed());
-            db.main_down_bytes = db.main_down_bytes.saturating_add(down.cast_signed());
-            traffic.main = Some(TrafficCounters {
-                up_bytes: db.main_up_bytes,
-                down_bytes: db.main_down_bytes,
-            });
+            db.main_traffic_counters.up_bytes =
+                db.main_traffic_counters.up_bytes.saturating_add(up);
+            db.main_traffic_counters.down_bytes =
+                db.main_traffic_counters.down_bytes.saturating_add(down);
+            traffic.main = Some(db.main_traffic_counters);
         }
     }
     drop(db);
@@ -5476,56 +5473,6 @@ mod tests {
 
     fn fixture_wire() -> Vec<u8> {
         hex::decode(crate::wire_protocol::CLIENT_GETCONF_AUDIO_FIXTURE).unwrap()
-    }
-
-    #[test]
-    fn legacy_json_migration_with_16_char_passwords_and_ip() {
-        use crate::model::{Database, PasswordEntry, load_database};
-
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("csqtt-legacy-getconf-{unique}"));
-        std::fs::create_dir_all(&directory).unwrap();
-
-        let mut legacy = Database {
-            main_password: "OwnerMainPass123".to_owned(),
-            ..Database::default()
-        };
-        legacy.passwords.insert(
-            "16charclientpass".to_owned(),
-            PasswordEntry {
-                ip: String::new(),
-                ..PasswordEntry::default()
-            },
-        );
-        std::fs::write(
-            directory.join("passwords.json"),
-            serde_json::to_vec_pretty(&legacy).unwrap(),
-        )
-        .unwrap();
-
-        let migrated = load_database(&directory).unwrap();
-        assert_eq!(migrated.passwords.len(), 1);
-        let (new_pass, entry) = migrated.passwords.iter().next().unwrap();
-        assert_eq!(new_pass.len(), 16);
-        assert_ne!(entry.ip, "");
-        assert_eq!(
-            getconf_credential_access(&migrated, new_pass),
-            Ok(CredentialAccess::Slot(new_pass.clone()))
-        );
-        assert_eq!(
-            getconf_credential_access(&migrated, "OwnerMainPass123"),
-            Ok(CredentialAccess::Main)
-        );
-        let mut epoch = PasswordEpochState::default();
-        assert_eq!(
-            epoch.admit(1_786_000_000, "fresh-session-salt"),
-            PasswordEpochDecision::Replaced
-        );
-        assert!(!directory.join("passwords.json").exists());
-        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[tokio::test]

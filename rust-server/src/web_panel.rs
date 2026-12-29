@@ -305,8 +305,8 @@ fn validate_proxy_profile_name(name: &str) -> Result<(), &'static str> {
 #[derive(Serialize)]
 struct ClientInfo {
     password: String,
-    down: i64,
-    up: i64,
+    up: u64,
+    down: u64,
     expires: i64,
     active: bool,
     active_sessions: usize,
@@ -1564,8 +1564,8 @@ async fn clients_get(
             };
             ClientInfo {
                 password: password.clone(),
-                down: entry.down_bytes,
-                up: entry.up_bytes,
+                up: entry.traffic_counters.up_bytes,
+                down: entry.traffic_counters.down_bytes,
                 expires: entry.expires_at,
                 active: !entry.is_deactivated && !is_expired(entry),
                 active_sessions: count_active_sessions(&state.app.sessions, password),
@@ -1601,16 +1601,19 @@ async fn clients_get(
         for s in &state.app.sessions {
             let sess = s.value();
             if secret_eq(&sess.password, &db.main_password) {
-                session_up += sess.up_bytes.load(Ordering::Relaxed).cast_signed();
-                session_down += sess.down_bytes.load(Ordering::Relaxed).cast_signed();
+                session_up += sess.up_bytes.load(Ordering::Relaxed);
+                session_down += sess.down_bytes.load(Ordering::Relaxed);
             }
         }
 
         let main_peer_port = state.app.listen.port();
         list.push(ClientInfo {
             password: db.main_password.clone(),
-            down: db.main_down_bytes + session_down,
-            up: db.main_up_bytes + session_up,
+            up: db.main_traffic_counters.up_bytes.saturating_add(session_up),
+            down: db
+                .main_traffic_counters
+                .down_bytes
+                .saturating_add(session_down),
             expires: 0,
             active: true,
             active_sessions: count_active_sessions(&state.app.sessions, &db.main_password),
@@ -1688,8 +1691,8 @@ async fn group_clients_get(
             };
             ClientInfo {
                 password: password.clone(),
-                down: entry.down_bytes,
-                up: entry.up_bytes,
+                down: entry.traffic_counters.down_bytes,
+                up: entry.traffic_counters.up_bytes,
                 expires: entry.expires_at,
                 active: !entry.is_deactivated && !is_expired(entry),
                 active_sessions: count_active_sessions(&state.app.sessions, password),
@@ -1838,8 +1841,7 @@ async fn clients_create(
             PasswordEntry {
                 ip,
                 expires_at: expires,
-                down_bytes: 0,
-                up_bytes: 0,
+                traffic_counters: model::TrafficCounters::default(),
                 vk_hash: vk_hashes.clone(),
                 ports,
                 is_deactivated: false,
@@ -2049,16 +2051,19 @@ async fn client_get(
             let sess = entry.value();
             if secret_eq(&sess.password, &db.main_password) {
                 active_sessions += 1;
-                session_up += sess.up_bytes.load(Ordering::Relaxed).cast_signed();
-                session_down += sess.down_bytes.load(Ordering::Relaxed).cast_signed();
+                session_up += sess.up_bytes.load(Ordering::Relaxed);
+                session_down += sess.down_bytes.load(Ordering::Relaxed);
             }
         }
 
         let main_peer_port = state.app.listen.port();
         let info = ClientInfo {
             password: db.main_password.clone(),
-            down: db.main_down_bytes + session_down,
-            up: db.main_up_bytes + session_up,
+            up: db.main_traffic_counters.up_bytes.saturating_add(session_up),
+            down: db
+                .main_traffic_counters
+                .down_bytes
+                .saturating_add(session_down),
             expires: 0,
             active: true,
             active_sessions,
@@ -2092,8 +2097,8 @@ async fn client_get(
         };
         let info = ClientInfo {
             password: password.clone(),
-            down: entry.down_bytes,
-            up: entry.up_bytes,
+            down: entry.traffic_counters.down_bytes,
+            up: entry.traffic_counters.up_bytes,
             expires: entry.expires_at,
             active: !entry.is_deactivated && !is_expired(entry),
             active_sessions,
@@ -2134,8 +2139,7 @@ async fn client_reset_traffic(
     let result = {
         let mut db = state.app.db.write().await;
         if secret_eq(&password, &db.main_password) {
-            db.main_up_bytes = 0;
-            db.main_down_bytes = 0;
+            db.main_traffic_counters = model::TrafficCounters::default();
             for s in &state.app.sessions {
                 if s.value().password == password {
                     s.value().up_bytes.store(0, Ordering::Relaxed);
@@ -2145,8 +2149,7 @@ async fn client_reset_traffic(
             let revision = state.app.db_persistence.submit(db.clone());
             Some(revision)
         } else if let Some(entry) = db.passwords.get_mut(&password) {
-            entry.up_bytes = 0;
-            entry.down_bytes = 0;
+            entry.traffic_counters = model::TrafficCounters::default();
             for s in &state.app.sessions {
                 if s.value().password == password {
                     s.value().up_bytes.store(0, Ordering::Relaxed);
@@ -2525,8 +2528,8 @@ struct ExportClientEntry {
     password: String,
     name: String,
     expires_at: i64,
-    down_bytes: i64,
-    up_bytes: i64,
+    up_bytes: u64,
+    down_bytes: u64,
     #[serde(default)]
     vk_hash: String,
     #[serde(default)]
@@ -2562,8 +2565,8 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
             password: pwd.clone(),
             name: entry.name.clone(),
             expires_at: entry.expires_at,
-            down_bytes: entry.down_bytes,
-            up_bytes: entry.up_bytes,
+            up_bytes: entry.traffic_counters.up_bytes,
+            down_bytes: entry.traffic_counters.down_bytes,
             vk_hash: entry.vk_hash.clone(),
             vk_hashes: entry.vk_hashes.clone(),
             vk_token_enabled: entry.vk_token_enabled,
@@ -2654,8 +2657,10 @@ async fn api_import_post(
                         PasswordEntry {
                             ip,
                             expires_at: c.expires_at,
-                            down_bytes: c.down_bytes,
-                            up_bytes: c.up_bytes,
+                            traffic_counters: model::TrafficCounters {
+                                down_bytes: c.down_bytes,
+                                up_bytes: c.up_bytes,
+                            },
                             vk_hash: c.vk_hash,
                             ports: c.ports,
                             is_deactivated: c.is_deactivated,
@@ -2733,8 +2738,8 @@ struct GroupInfo {
     admin_uuid: String,
     sub_uuid: String,
     member_count: usize,
-    up: i64,
-    down: i64,
+    up: u64,
+    down: u64,
     active_sessions: usize,
 }
 
@@ -2743,14 +2748,14 @@ async fn groups_get(State(state): State<WebState>) -> Response {
     let mut list = Vec::new();
     for group in db.groups.values() {
         let mut member_count = 0;
-        let mut up = 0i64;
-        let mut down = 0i64;
+        let mut up = 0;
+        let mut down = 0;
         let mut active_sessions = 0;
         for (pass, p_entry) in &db.passwords {
             if p_entry.group_id == group.id {
                 member_count += 1;
-                up += p_entry.up_bytes;
-                down += p_entry.down_bytes;
+                up += p_entry.traffic_counters.up_bytes;
+                down += p_entry.traffic_counters.down_bytes;
                 active_sessions += count_active_sessions(&state.app.sessions, pass);
             }
         }
@@ -3458,12 +3463,10 @@ async fn api_clients_batch_reset_traffic(
         let mut db = state.app.db.write().await;
         for pwd in &req.passwords {
             if pwd == &db.main_password {
-                db.main_down_bytes = 0;
-                db.main_up_bytes = 0;
+                db.main_traffic_counters = model::TrafficCounters::default();
                 updated += 1;
             } else if let Some(entry) = db.passwords.get_mut(pwd) {
-                entry.down_bytes = 0;
-                entry.up_bytes = 0;
+                entry.traffic_counters = model::TrafficCounters::default();
                 updated += 1;
             }
         }
@@ -3613,8 +3616,8 @@ async fn group_admin_data_get(
                 "password": pass,
                 "name": p_entry.name,
                 "expires": p_entry.expires_at,
-                "up": p_entry.up_bytes,
-                "down": p_entry.down_bytes,
+                "up": p_entry.traffic_counters.up_bytes.cast_signed(),
+                "down": p_entry.traffic_counters.down_bytes.cast_signed(),
                 "active": !p_entry.is_deactivated && !model::is_expired(p_entry),
                 "is_deactivated": p_entry.is_deactivated,
                 "active_sessions": count_active_sessions(&state.app.sessions, pass),
@@ -3763,8 +3766,7 @@ async fn group_admin_client_create(
     let entry = model::PasswordEntry {
         ip,
         expires_at,
-        down_bytes: 0,
-        up_bytes: 0,
+        traffic_counters: model::TrafficCounters::default(),
         vk_hash: String::new(),
         ports: String::new(),
         is_deactivated: false,
@@ -3864,8 +3866,7 @@ async fn group_admin_client_reset_traffic(
     if entry.group_id != group_id {
         return (StatusCode::FORBIDDEN, "forbidden").into_response();
     }
-    entry.up_bytes = 0;
-    entry.down_bytes = 0;
+    entry.traffic_counters = model::TrafficCounters::default();
     for s in &state.app.sessions {
         if s.value().password == password {
             s.value().up_bytes.store(0, Ordering::Relaxed);
@@ -4092,24 +4093,24 @@ struct RoutingRuleInfo {
 async fn routing_rules_get(State(state): State<WebState>) -> Response {
     let db = state.app.db.read().await;
     let mut list = Vec::new();
-    for rule in db.routing_rules.values() {
+    for (id, rule) in &db.routing_rules {
         let mut assigned_groups = Vec::new();
         for group in db.groups.values() {
-            if group.routing_rule_id == rule.id {
+            if group.routing_rule_id == *id {
                 assigned_groups.push(group.id.clone());
             }
         }
         let mut assigned_clients = Vec::new();
-        if !db.main_password.is_empty() && db.main_routing_rule_id == rule.id {
+        if !db.main_password.is_empty() && db.main_routing_rule_id == *id {
             assigned_clients.push(db.main_password.clone());
         }
         for (pass, entry) in &db.passwords {
-            if entry.routing_rule_id == rule.id {
+            if entry.routing_rule_id == *id {
                 assigned_clients.push(pass.clone());
             }
         }
         list.push(RoutingRuleInfo {
-            id: rule.id.clone(),
+            id: id.clone(),
             name: rule.name.clone(),
             is_whitelist: rule.is_whitelist,
             mode: if rule.is_whitelist {
@@ -4234,7 +4235,6 @@ async fn routing_rules_create(
     };
     let id = format!("rule_{}", random_token(8));
     let rule = RoutingRule {
-        id: id.clone(),
         name,
         is_whitelist,
         packages: request.packages,

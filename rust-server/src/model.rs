@@ -2,14 +2,15 @@ use anyhow::{Context, Result, bail};
 use base64::Engine;
 use hkdf::Hkdf;
 use rand::{TryRng, rngs::SysRng};
-use rusqlite::Connection;
+use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
     fs,
-    path::{Path, PathBuf},
-    sync::{Arc, Condvar, LazyLock, Mutex},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::Path,
+    sync::{Arc, Condvar, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -17,7 +18,6 @@ use subtle::ConstantTimeEq;
 const PASSWORD_LEN: usize = 16;
 const PASS_CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 pub const DEFAULT_AUTO_RESTART_INTERVAL_HOURS: u8 = 0;
-static DATABASE_SAVE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -45,7 +45,6 @@ pub struct ClientGroup {
     reason = "Flat JSON schema with independent routing filter flags"
 )]
 pub struct RoutingRule {
-    pub id: String,
     pub name: String,
     pub is_whitelist: bool,
     pub packages: Vec<String>,
@@ -62,8 +61,7 @@ pub struct PasswordEntry {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ip: String,
     pub expires_at: i64,
-    pub down_bytes: i64,
-    pub up_bytes: i64,
+    pub traffic_counters: TrafficCounters,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub vk_hash: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -246,67 +244,154 @@ impl<'de> serde::Deserialize<'de> for LocalProxyState {
 #[serde(default)]
 pub struct Database {
     pub main_password: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub main_sub_uuid: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub main_vk_hashes: String,
+    pub main_vk_token_enabled: bool,
     pub dns: String,
-    #[serde(default)]
     pub dns_provider: String,
-    #[serde(default)]
     pub auto_restart_interval_hours: Option<u8>,
-    pub main_up_bytes: i64,
-    pub main_down_bytes: i64,
     pub admin_id: String,
     pub bot_token: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub vk_access_token: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub vk_hashes: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub main_sub_uuid: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub main_vk_hashes: String,
-    #[serde(default)]
-    pub main_vk_token_enabled: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub main_routing_rule_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub main_workers: Option<u32>,
-    #[serde(default, alias = "slots")]
+    pub logging_active: Option<bool>,
+    pub main_traffic_counters: TrafficCounters,
+    #[serde(alias = "slots")]
     pub passwords: BTreeMap<String, PasswordEntry>,
     pub web_sessions: BTreeMap<String, i64>,
-    pub logging_active: Option<bool>,
-    #[serde(default)]
     pub local_proxy: LocalProxyState,
-    #[serde(default)]
     pub groups: BTreeMap<String, ClientGroup>,
-    #[serde(default)]
     pub routing_rules: BTreeMap<String, RoutingRule>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct TrafficCounters {
-    pub up_bytes: i64,
-    pub down_bytes: i64,
-}
-
-#[derive(Debug, Default)]
-pub struct TrafficSnapshot {
-    pub main: Option<TrafficCounters>,
-    pub passwords: BTreeMap<String, TrafficCounters>,
-}
-
-impl TrafficSnapshot {
-    fn merge_from(&mut self, mut newer: Self) {
-        if newer.main.is_some() {
-            self.main = newer.main;
-        }
-        self.passwords.append(&mut newer.passwords);
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.main.is_none() && self.passwords.is_empty()
-    }
-}
-
 impl Database {
+    fn read_from(database: &redb::Database) -> Result<Self> {
+        let read_txn = database.begin_read().context("begin read transaction")?;
+        let mut db = Self::default();
+
+        let meta = read_txn.open_table(META_TABLE).context("open meta table")?;
+        for item in meta.iter().context("iterate meta")? {
+            let (key, value) = item.context("read meta row")?;
+            match key.value() {
+                FORMAT_VERSION_KEY => {
+                    let value = value.value();
+                    anyhow::ensure!(
+                        value == FORMAT_VERSION,
+                        "unsupported database format version {value}",
+                    );
+                }
+                "main_password" => value.value().clone_into(&mut db.main_password),
+                "main_sub_uuid" => value.value().clone_into(&mut db.main_sub_uuid),
+                "main_vk_hashes" => value.value().clone_into(&mut db.main_vk_hashes),
+                "main_vk_token_enabled" => db.main_vk_token_enabled = value.value() == "1",
+                "dns" => value.value().clone_into(&mut db.dns),
+                "dns_provider" => value.value().clone_into(&mut db.dns_provider),
+                "auto_restart_interval_hours" => value
+                    .value()
+                    .parse()
+                    .ok()
+                    .clone_into(&mut db.auto_restart_interval_hours),
+                "admin_id" => value.value().clone_into(&mut db.admin_id),
+                "bot_token" => value.value().clone_into(&mut db.bot_token),
+                "vk_access_token" => value.value().clone_into(&mut db.vk_access_token),
+                "vk_hashes" => value.value().clone_into(&mut db.vk_hashes),
+                "main_routing_rule_id" => value.value().clone_into(&mut db.main_routing_rule_id),
+                "main_workers" => value
+                    .value()
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(|w| (3..=100).contains(&w).then_some(w))
+                    .clone_into(&mut db.main_workers),
+                "logging_active" => db.logging_active.clone_from(&Some(value.value() == "1")),
+                _ => {}
+            }
+        }
+
+        let counters = read_txn
+            .open_table(COUNTERS_TABLE)
+            .context("open counters table")?;
+        if let Some(main) = counters
+            .get(MAIN_TRAFFIC_KEY)
+            .context("read main traffic counters")?
+        {
+            db.main_traffic_counters.clone_from(&main.value());
+        }
+
+        let passwords = read_txn
+            .open_table(PASSWORDS_TABLE)
+            .context("open passwords table")?;
+        for item in passwords.iter().context("iterate passwords")? {
+            let (password, encoded) = item.context("read password row")?;
+            db.passwords.insert(
+                password.value().to_owned(),
+                decode_json(encoded.value(), "password entry")?,
+            );
+        }
+
+        let groups = read_txn
+            .open_table(CLIENT_GROUPS_TABLE)
+            .context("open client_groups table")?;
+        for item in groups.iter().context("iterate client_groups")? {
+            let (id, encoded) = item.context("read group row")?;
+            let mut group: ClientGroup = decode_json(encoded.value(), "client group")?;
+            if group.id != id.value() {
+                id.value().clone_into(&mut group.id);
+            }
+            db.groups.insert(id.value().to_owned(), group);
+        }
+
+        let rules = read_txn
+            .open_table(ROUTING_RULES_TABLE)
+            .context("open routing_rules table")?;
+        for item in rules.iter().context("iterate routing_rules")? {
+            let (id, encoded) = item.context("read routing rule row")?;
+            let rule: RoutingRule = decode_json(encoded.value(), "routing rule")?;
+            db.routing_rules.insert(id.value().to_owned(), rule);
+        }
+
+        let profiles = read_txn
+            .open_table(LOCAL_PROXY_PROFILES_TABLE)
+            .context("open local_proxy_profiles table")?;
+        let mut rows = Vec::new();
+        for item in profiles.iter().context("iterate local proxy profiles")? {
+            let (id, encoded) = item.context("read local proxy profile row")?;
+            let mut row: LocalProxyProfileRow =
+                decode_json(encoded.value(), "local proxy profile")?;
+            if row.profile.id != id.value() {
+                id.value().clone_into(&mut row.profile.id);
+            }
+            rows.push(row);
+        }
+        rows.sort_by(|left, right| {
+            left.sort_order
+                .cmp(&right.sort_order)
+                .then_with(|| left.profile.id.cmp(&right.profile.id))
+        });
+        db.local_proxy.profiles = rows.into_iter().map(|row| row.profile).collect();
+
+        let state = read_txn
+            .open_table(LOCAL_PROXY_STATE_TABLE)
+            .context("open local_proxy_state table")?;
+        if let Some(active) = state
+            .get(ACTIVE_PROFILE_KEY)
+            .context("read active local proxy profile")?
+        {
+            active
+                .value()
+                .clone_into(&mut db.local_proxy.active_profile_id);
+        }
+        db.local_proxy.normalize();
+        Ok(db)
+    }
+
     pub fn auto_restart_interval_hours(&self) -> u8 {
         self.auto_restart_interval_hours
             .unwrap_or(DEFAULT_AUTO_RESTART_INTERVAL_HOURS)
@@ -358,51 +443,72 @@ impl Database {
         }
         repairs
     }
+}
 
-    // fn resolve_routing_rule<'a>(&'a self, password: &str) -> Option<&'a RoutingRule> {
-    //     if secret_eq(password, &self.main_password)
-    //         && !self.main_routing_rule_id.is_empty()
-    //         && let Some(rule) = self.routing_rules.get(&self.main_routing_rule_id)
-    //     {
-    //         return Some(rule);
-    //     }
-    //     if let Some(entry) = self.passwords.get(password) {
-    //         if !entry.routing_rule_id.is_empty()
-    //             && let Some(rule) = self.routing_rules.get(&entry.routing_rule_id)
-    //         {
-    //             return Some(rule);
-    //         }
-    //         if !entry.group_id.is_empty()
-    //             && let Some(group) = self.groups.get(&entry.group_id)
-    //             && !group.routing_rule_id.is_empty()
-    //             && let Some(rule) = self.routing_rules.get(&group.routing_rule_id)
-    //         {
-    //             return Some(rule);
-    //         }
-    //     }
-    //     None
-    // }
-    //
-    // fn resolve_worker_limit(&self, password: &str) -> Option<u32> {
-    //     if secret_eq(password, &self.main_password) {
-    //         return self.main_workers.filter(|&w| (3..=100).contains(&w));
-    //     }
-    //     if let Some(entry) = self.passwords.get(password) {
-    //         if let Some(w) = entry.workers
-    //             && (3..=100).contains(&w)
-    //         {
-    //             return Some(w);
-    //         }
-    //         if !entry.group_id.is_empty()
-    //             && let Some(group) = self.groups.get(&entry.group_id)
-    //             && let Some(w) = group.workers
-    //             && (3..=100).contains(&w)
-    //         {
-    //             return Some(w);
-    //         }
-    //     }
-    //     None
-    // }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficCounters {
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+}
+
+impl redb::Value for TrafficCounters {
+    type SelfType<'a>
+        = Self
+    where
+        Self: 'a;
+
+    type AsBytes<'a>
+        = [u8; 16]
+    where
+        Self: 'a;
+
+    fn fixed_width() -> Option<usize> {
+        Some(16)
+    }
+
+    fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
+    where
+        Self: 'a,
+    {
+        let (up, down) = data.split_at(8);
+        Self {
+            up_bytes: u64::from_le_bytes(up.try_into().unwrap()),
+            down_bytes: u64::from_le_bytes(down.try_into().unwrap()),
+        }
+    }
+
+    fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
+    where
+        Self: 'b,
+    {
+        let mut buf = [0; 16];
+        buf[0..8].copy_from_slice(&value.up_bytes.to_le_bytes());
+        buf[8..16].copy_from_slice(&value.down_bytes.to_le_bytes());
+        buf
+    }
+
+    fn type_name() -> redb::TypeName {
+        redb::TypeName::new("csqtt::TrafficCounters")
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct TrafficSnapshot {
+    pub main: Option<TrafficCounters>,
+    pub passwords: BTreeMap<String, TrafficCounters>,
+}
+
+impl TrafficSnapshot {
+    fn merge_from(&mut self, mut newer: Self) {
+        if newer.main.is_some() {
+            self.main = newer.main;
+        }
+        self.passwords.append(&mut newer.passwords);
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.main.is_none() && self.passwords.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -411,16 +517,18 @@ pub struct DatabasePersistence {
 }
 
 struct DatabasePersistenceInner {
-    config_dir: PathBuf,
+    database: Mutex<Option<redb::Database>>,
     state: Mutex<DatabasePersistenceState>,
     queue_ready: Condvar,
     notify: tokio::sync::Notify,
+    worker_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 #[derive(Default)]
 struct DatabasePersistenceState {
     queue: PersistenceQueue,
     last_error: Option<Arc<str>>,
+    stop_requested: bool,
 }
 
 #[derive(Debug)]
@@ -435,7 +543,6 @@ struct PersistenceQueue {
     processed_revision: u64,
     successful_revision: u64,
     pending: VecDeque<(u64, PersistenceUpdate)>,
-    worker_running: bool,
 }
 
 impl PersistenceQueue {
@@ -444,17 +551,15 @@ impl PersistenceQueue {
         self.next_revision
     }
 
-    fn submit_snapshot(&mut self, snapshot: Database) -> (u64, bool) {
+    fn submit_snapshot(&mut self, snapshot: Database) -> u64 {
         let revision = self.next_revision();
         self.pending.clear();
         self.pending
             .push_back((revision, PersistenceUpdate::Snapshot(Box::new(snapshot))));
-        let start_worker = !self.worker_running;
-        self.worker_running = true;
-        (revision, start_worker)
+        revision
     }
 
-    fn submit_traffic(&mut self, traffic: TrafficSnapshot) -> (u64, bool) {
+    fn submit_traffic(&mut self, traffic: TrafficSnapshot) -> u64 {
         let revision = self.next_revision();
         if let Some((pending_revision, PersistenceUpdate::Traffic(pending))) =
             self.pending.back_mut()
@@ -465,9 +570,7 @@ impl PersistenceQueue {
             self.pending
                 .push_back((revision, PersistenceUpdate::Traffic(traffic)));
         }
-        let start_worker = !self.worker_running;
-        self.worker_running = true;
-        (revision, start_worker)
+        revision
     }
 
     fn take_pending(&mut self) -> Option<(u64, PersistenceUpdate)> {
@@ -485,53 +588,91 @@ impl PersistenceQueue {
 }
 
 impl DatabasePersistence {
-    pub fn new(config_dir: PathBuf) -> Result<Self> {
+    pub fn new(database: redb::Database) -> Result<Self> {
         let inner = Arc::new(DatabasePersistenceInner {
-            config_dir,
+            database: Mutex::new(Some(database)),
             state: Mutex::new(DatabasePersistenceState::default()),
             queue_ready: Condvar::new(),
             notify: tokio::sync::Notify::new(),
+            worker_handle: Mutex::new(None),
         });
         let worker = inner.clone();
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("csqtt-db-writer".to_owned())
             .spawn(move || database_persistence_worker(&worker))
             .context("start database persistence worker")?;
+        *inner
+            .worker_handle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
         Ok(Self { inner })
     }
 
-    pub fn submit(&self, snapshot: Database) -> u64 {
-        let (revision, _) = {
+    fn enqueue(&self, push: impl FnOnce(&mut PersistenceQueue) -> u64) -> u64 {
+        let revision = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.queue.submit_snapshot(snapshot)
+            if state.stop_requested {
+                state.queue.successful_revision
+            } else {
+                push(&mut state.queue)
+            }
         };
         self.inner.queue_ready.notify_one();
         revision
+    }
+
+    pub fn submit(&self, snapshot: Database) -> u64 {
+        self.enqueue(|queue| queue.submit_snapshot(snapshot))
     }
 
     pub fn submit_traffic(&self, traffic: TrafficSnapshot) -> u64 {
         if traffic.is_empty() {
             return 0;
         }
-        let (revision, _) = {
+        self.enqueue(|queue| queue.submit_traffic(traffic))
+    }
+
+    pub fn shutdown(&self) -> Result<()> {
+        let handle = {
             let mut state = self
                 .inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.queue.submit_traffic(traffic)
+            state.stop_requested = true;
+            drop(state);
+            self.inner.queue_ready.notify_all();
+            self.inner
+                .worker_handle
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
         };
-        self.inner.queue_ready.notify_one();
-        revision
+        if let Some(handle) = handle {
+            drop(handle.join());
+        }
+
+        let database = self
+            .inner
+            .database
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(database) = database {
+            database.close().context("close database")?;
+        }
+        Ok(())
     }
 
     pub async fn wait(&self, revision: u64) -> Result<()> {
         loop {
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
 
             {
                 let state = self
@@ -558,26 +699,30 @@ impl DatabasePersistence {
 }
 
 fn database_persistence_worker(inner: &Arc<DatabasePersistenceInner>) {
-    let mut connection = None;
     loop {
-        let (revision, update) = {
+        let next = {
             let mut state = inner
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while state.queue.pending.is_empty() {
+            while state.queue.pending.is_empty() && !state.stop_requested {
                 state = inner
                     .queue_ready
                     .wait(state)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
-            state.queue.take_pending().expect("pending database update")
+            state.queue.take_pending()
         };
-        let result = persist_database_update(&inner.config_dir, &mut connection, update);
+        let Some((revision, update)) = next else {
+            break;
+        };
+        let result = inner
+            .database
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(Ok(()), |database| persist_database_update(database, update));
         let error = result.err().map(|error| format!("{error:#}").into());
-        if error.is_some() {
-            connection = None;
-        }
         {
             let mut state = inner
                 .state
@@ -592,6 +737,7 @@ fn database_persistence_worker(inner: &Arc<DatabasePersistenceInner>) {
         }
         inner.notify.notify_waiters();
     }
+    inner.notify.notify_waiters();
 }
 
 pub fn now() -> i64 {
@@ -785,766 +931,278 @@ pub fn resolve_session_ip(db: &Database, session_password: &str) -> Option<Strin
     })
 }
 
-const DATABASE_FILE: &str = "csqtt.db";
-// const LEGACY_DATABASE_FILE: &str = "passwords.json";
-// const LEGACY_DATABASE_IMPORTED_FILE: &str = "passwords.json.imported";
-// const LEGACY_DATABASE_FILES: [&str; 2] = [LEGACY_DATABASE_FILE, LEGACY_DATABASE_IMPORTED_FILE];
+const DATABASE_FILE: &str = "csqtt.redb";
+const FORMAT_VERSION: &str = "1";
+const COMPACT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 
-const DATABASE_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS counters (
-    id              INTEGER PRIMARY KEY CHECK (id = 1),
-    main_up_bytes   INTEGER NOT NULL DEFAULT 0,
-    main_down_bytes INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS passwords (
-    password       TEXT PRIMARY KEY,
-    ip             TEXT    NOT NULL DEFAULT '',
-    expires_at     INTEGER NOT NULL DEFAULT 0,
-    down_bytes     INTEGER NOT NULL DEFAULT 0,
-    up_bytes       INTEGER NOT NULL DEFAULT 0,
-    vk_hash        TEXT    NOT NULL DEFAULT '',
-    ports          TEXT    NOT NULL DEFAULT '',
-    is_deactivated INTEGER NOT NULL DEFAULT 0,
-    name           TEXT    NOT NULL DEFAULT '',
-    vk_hashes      TEXT    NOT NULL DEFAULT '',
-    vk_token_enabled INTEGER NOT NULL DEFAULT 0,
-    dtls_port      INTEGER NOT NULL DEFAULT 0,
-    wg_port        INTEGER NOT NULL DEFAULT 0,
-    local_port     INTEGER NOT NULL DEFAULT 0,
-    group_id       TEXT    NOT NULL DEFAULT '',
-    routing_rule_id TEXT   NOT NULL DEFAULT '',
-    sub_uuid       TEXT    NOT NULL DEFAULT '',
-    workers        INTEGER
-);
-CREATE TABLE IF NOT EXISTS local_proxy_profiles (
-    id         TEXT PRIMARY KEY,
-    sort_order INTEGER NOT NULL,
-    name       TEXT    NOT NULL,
-    port       INTEGER NOT NULL,
-    username   TEXT    NOT NULL DEFAULT '',
-    password   TEXT    NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS local_proxy_state (
-    id                INTEGER PRIMARY KEY CHECK (id = 1),
-    active_profile_id TEXT NOT NULL DEFAULT ''
-);
-CREATE TABLE IF NOT EXISTS client_groups (
-    id              TEXT PRIMARY KEY,
-    name            TEXT NOT NULL,
-    routing_rule_id TEXT NOT NULL DEFAULT '',
-    admin_uuid      TEXT NOT NULL DEFAULT '',
-    sub_uuid        TEXT NOT NULL DEFAULT '',
-    workers         INTEGER,
-    vk_token        TEXT,
-    vk_hashes       TEXT
-);
-CREATE TABLE IF NOT EXISTS routing_rules (
-    id                   TEXT PRIMARY KEY,
-    name                 TEXT NOT NULL,
-    is_whitelist         INTEGER NOT NULL DEFAULT 0,
-    packages_json        TEXT NOT NULL DEFAULT '[]',
-    template_domains     INTEGER NOT NULL DEFAULT 0,
-    direct_domains       TEXT NOT NULL DEFAULT '[]',
-    domains_is_whitelist INTEGER NOT NULL DEFAULT 0,
-    ip_is_whitelist      INTEGER NOT NULL DEFAULT 0,
-    ips_json             TEXT NOT NULL DEFAULT '[]'
-);
-";
+const MAIN_TRAFFIC_KEY: &str = "main";
+const ACTIVE_PROFILE_KEY: &str = "active_profile_id";
+const FORMAT_VERSION_KEY: &str = "format_version";
 
-fn open_database_connection(config_dir: &Path) -> Result<Connection> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(config_dir)?;
-    fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700))?;
+const META_TABLE: redb::TableDefinition<'_, &str, &str> = redb::TableDefinition::new("meta");
+const COUNTERS_TABLE: redb::TableDefinition<'_, &str, TrafficCounters> =
+    redb::TableDefinition::new("counters");
+const PASSWORDS_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+    redb::TableDefinition::new("passwords");
+const CLIENT_GROUPS_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+    redb::TableDefinition::new("client_groups");
+const ROUTING_RULES_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+    redb::TableDefinition::new("routing_rules");
+const LOCAL_PROXY_PROFILES_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+    redb::TableDefinition::new("local_proxy_profiles");
+const LOCAL_PROXY_STATE_TABLE: redb::TableDefinition<'_, &str, &str> =
+    redb::TableDefinition::new("local_proxy_state");
+
+pub fn open_database(config_dir: &Path) -> Result<redb::Database> {
+    // fs::create_dir_all(config_dir)?;
+    // fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700))?;
+
     let path = config_dir.join(DATABASE_FILE);
-    let connection = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
-    connection
-        .pragma_update(None, "journal_mode", "WAL")
-        .context("enable WAL journal mode")?;
-    connection
-        .pragma_update(None, "synchronous", "FULL")
-        .context("set synchronous FULL")?;
-    connection
-        .execute_batch(DATABASE_SCHEMA)
-        .with_context(|| format!("schema {}", path.display()))?;
-    ensure_password_columns(&connection)?;
-    ensure_routing_rule_columns(&connection)?;
-    ensure_client_group_columns(&connection)?;
-    Ok(connection)
-}
+    let mut db =
+        redb::Database::create(&path).with_context(|| format!("open {}", path.display()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod {}", path.display()))?;
 
-fn ensure_client_group_columns(connection: &Connection) -> Result<()> {
-    let mut statement = connection
-        .prepare("PRAGMA table_info(client_groups)")
-        .context("prepare client_groups schema check")?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .context("read client_groups schema")?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("collect client_groups schema")?;
-    if !columns.iter().any(|column| column == "admin_uuid") {
-        connection
-            .execute(
-                "ALTER TABLE client_groups ADD COLUMN admin_uuid TEXT NOT NULL DEFAULT ''",
-                [],
-            )
-            .context("add admin_uuid column")?;
+    let allocated = fs::metadata(&path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .blocks()
+        .saturating_mul(512);
+    if allocated > COMPACT_THRESHOLD_BYTES {
+        let compacted = db
+            .compact(redb::CompactionMode::Balanced)
+            .context("compact database")?;
+        if compacted {
+            eprintln!("[DB] compacted {}", path.display());
+        }
     }
-    if !columns.iter().any(|column| column == "sub_uuid") {
-        connection
-            .execute(
-                "ALTER TABLE client_groups ADD COLUMN sub_uuid TEXT NOT NULL DEFAULT ''",
-                [],
-            )
-            .context("add sub_uuid column")?;
-    }
-    if !columns.iter().any(|column| column == "workers") {
-        connection
-            .execute("ALTER TABLE client_groups ADD COLUMN workers INTEGER", [])
-            .context("add workers column")?;
-    }
-    if !columns.iter().any(|column| column == "vk_token") {
-        connection
-            .execute("ALTER TABLE client_groups ADD COLUMN vk_token TEXT", [])
-            .context("add vk_token column")?;
-    }
-    if !columns.iter().any(|column| column == "vk_hashes") {
-        connection
-            .execute("ALTER TABLE client_groups ADD COLUMN vk_hashes TEXT", [])
-            .context("add vk_hashes column")?;
-    }
-    Ok(())
-}
 
-fn ensure_routing_rule_columns(connection: &Connection) -> Result<()> {
-    let mut statement = connection
-        .prepare("PRAGMA table_info(routing_rules)")
-        .context("prepare routing_rules schema check")?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .context("read routing_rules schema")?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("collect routing_rules schema")?;
-    if !columns
-        .iter()
-        .any(|column| column == "domains_is_whitelist")
-    {
-        connection
-            .execute(
-                "ALTER TABLE routing_rules ADD COLUMN domains_is_whitelist INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .context("add domains_is_whitelist column")?;
-    }
-    if !columns.iter().any(|column| column == "ip_is_whitelist") {
-        connection
-            .execute(
-                "ALTER TABLE routing_rules ADD COLUMN ip_is_whitelist INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .context("add ip_is_whitelist column")?;
-    }
-    if !columns.iter().any(|column| column == "ips_json") {
-        connection
-            .execute(
-                "ALTER TABLE routing_rules ADD COLUMN ips_json TEXT NOT NULL DEFAULT '[]'",
-                [],
-            )
-            .context("add ips_json column")?;
-    }
-    Ok(())
-}
-
-fn ensure_password_columns(connection: &Connection) -> Result<()> {
-    let mut statement = connection
-        .prepare("PRAGMA table_info(passwords)")
-        .context("prepare password schema check")?;
-    let columns = statement
-        .query_map([], |row| row.get::<_, String>(1))
-        .context("read password schema")?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .context("collect password schema")?;
-    if !columns.iter().any(|column| column == "ip") {
-        connection
-            .execute(
-                "ALTER TABLE passwords ADD COLUMN ip TEXT NOT NULL DEFAULT ''",
-                [],
-            )
-            .context("add ip column")?;
-    }
-    if !columns.iter().any(|column| column == "vk_token_enabled") {
-        connection
-            .execute(
-                "ALTER TABLE passwords ADD COLUMN vk_token_enabled INTEGER NOT NULL DEFAULT 0",
-                [],
-            )
-            .context("add vk_token_enabled column")?;
-    }
-    if !columns.iter().any(|column| column == "group_id") {
-        connection
-            .execute(
-                "ALTER TABLE passwords ADD COLUMN group_id TEXT NOT NULL DEFAULT ''",
-                [],
-            )
-            .context("add group_id column")?;
-    }
-    if !columns.iter().any(|column| column == "routing_rule_id") {
-        connection
-            .execute(
-                "ALTER TABLE passwords ADD COLUMN routing_rule_id TEXT NOT NULL DEFAULT ''",
-                [],
-            )
-            .context("add routing_rule_id column")?;
-    }
-    if !columns.iter().any(|column| column == "sub_uuid") {
-        connection
-            .execute(
-                "ALTER TABLE passwords ADD COLUMN sub_uuid TEXT NOT NULL DEFAULT ''",
-                [],
-            )
-            .context("add sub_uuid column")?;
-    }
-    if !columns.iter().any(|column| column == "workers") {
-        connection
-            .execute("ALTER TABLE passwords ADD COLUMN workers INTEGER", [])
-            .context("add workers column")?;
-    }
-    Ok(())
-}
-
-fn existing_row_keys(transaction: &rusqlite::Transaction<'_>, select: &str) -> Result<Vec<String>> {
-    let mut statement = transaction
-        .prepare(select)
-        .with_context(|| format!("prepare {select}"))?;
-    let rows = statement
-        .query_map([], |row| row.get::<_, String>(0))
-        .with_context(|| format!("query {select}"))?;
-    rows.collect::<std::result::Result<Vec<_>, _>>()
-        .with_context(|| format!("read {select}"))
-}
-
-fn write_database_snapshot(connection: &mut Connection, db: &Database) -> Result<()> {
-    let transaction = connection
-        .transaction()
-        .context("begin database transaction")?;
-    let auto_restart_interval_hours = db.auto_restart_interval_hours().to_string();
-    for (key, value) in [
-        ("main_password", db.main_password.as_str()),
-        ("main_sub_uuid", db.main_sub_uuid.as_str()),
-        ("main_vk_hashes", db.main_vk_hashes.as_str()),
-        (
-            "main_vk_token_enabled",
-            if db.main_vk_token_enabled { "1" } else { "0" },
-        ),
-        ("dns", db.dns.as_str()),
-        ("dns_provider", db.dns_provider.as_str()),
-        (
-            "auto_restart_interval_hours",
-            auto_restart_interval_hours.as_str(),
-        ),
-        ("admin_id", db.admin_id.as_str()),
-        ("bot_token", db.bot_token.as_str()),
-        ("vk_access_token", db.vk_access_token.as_str()),
-        ("vk_hashes", db.vk_hashes.as_str()),
-        ("main_routing_rule_id", db.main_routing_rule_id.as_str()),
-    ] {
-        transaction
-            .execute(
-                "INSERT INTO meta (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![key, value],
-            )
-            .context("write meta")?;
-    }
-    if let Some(w) = db.main_workers {
-        transaction
-            .execute(
-                "INSERT INTO meta (key, value) VALUES ('main_workers', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![w.to_string()],
-            )
-            .context("write main_workers")?;
-    } else {
-        transaction
-            .execute("DELETE FROM meta WHERE key = 'main_workers'", [])
-            .context("clear main_workers")?;
-    }
-    if let Some(active) = db.logging_active {
-        transaction
-            .execute(
-                "INSERT INTO meta (key, value) VALUES ('logging_active', ?1)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                rusqlite::params![if active { "1" } else { "0" }],
-            )
-            .context("write logging_active")?;
-    } else {
-        transaction
-            .execute("DELETE FROM meta WHERE key = 'logging_active'", [])
-            .context("clear logging_active")?;
-    }
-    transaction
-        .execute(
-            "INSERT INTO counters (id, main_up_bytes, main_down_bytes) VALUES (1, ?1, ?2)
-             ON CONFLICT(id) DO UPDATE SET
-                main_up_bytes = excluded.main_up_bytes,
-                main_down_bytes = excluded.main_down_bytes",
-            rusqlite::params![db.main_up_bytes, db.main_down_bytes],
-        )
-        .context("write counters")?;
-    for password in existing_row_keys(&transaction, "SELECT password FROM passwords")? {
-        if !db.passwords.contains_key(&password) {
-            transaction
-                .execute(
-                    "DELETE FROM passwords WHERE password = ?1",
-                    rusqlite::params![password],
-                )
-                .with_context(|| format!("remove password {}", secret_tag(&password)))?;
-        }
-    }
-    for group_id in existing_row_keys(&transaction, "SELECT id FROM client_groups")? {
-        if !db.groups.contains_key(&group_id) {
-            transaction
-                .execute(
-                    "DELETE FROM client_groups WHERE id = ?1",
-                    rusqlite::params![group_id],
-                )
-                .with_context(|| format!("remove group {group_id}"))?;
-        }
-    }
-    {
-        let mut insert = transaction
-            .prepare(
-                "INSERT INTO client_groups (id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    routing_rule_id = excluded.routing_rule_id,
-                    admin_uuid = excluded.admin_uuid,
-                    sub_uuid = excluded.sub_uuid,
-                    workers = excluded.workers,
-                    vk_token = excluded.vk_token,
-                    vk_hashes = excluded.vk_hashes",
-            )
-            .context("prepare client_groups insert")?;
-        for group in db.groups.values() {
-            insert
-                .execute(rusqlite::params![
-                    group.id,
-                    group.name,
-                    group.routing_rule_id,
-                    group.admin_uuid,
-                    group.sub_uuid,
-                    group.workers.map(i64::from),
-                    group.vk_token.as_deref(),
-                    group.vk_hashes.as_deref(),
-                ])
-                .with_context(|| format!("write group {}", group.id))?;
-        }
-    }
-    for rule_id in existing_row_keys(&transaction, "SELECT id FROM routing_rules")? {
-        if !db.routing_rules.contains_key(&rule_id) {
-            transaction
-                .execute(
-                    "DELETE FROM routing_rules WHERE id = ?1",
-                    rusqlite::params![rule_id],
-                )
-                .with_context(|| format!("remove routing rule {rule_id}"))?;
-        }
-    }
-    {
-        let mut insert = transaction
-            .prepare(
-                "INSERT INTO routing_rules (
-                    id, name, is_whitelist, packages_json, template_domains, direct_domains,
-                    domains_is_whitelist, ip_is_whitelist, ips_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    is_whitelist = excluded.is_whitelist,
-                    packages_json = excluded.packages_json,
-                    template_domains = excluded.template_domains,
-                    direct_domains = excluded.direct_domains,
-                    domains_is_whitelist = excluded.domains_is_whitelist,
-                    ip_is_whitelist = excluded.ip_is_whitelist,
-                    ips_json = excluded.ips_json",
-            )
-            .context("prepare routing_rules insert")?;
-        for rule in db.routing_rules.values() {
-            let pkgs = serde_json::to_string(&rule.packages).unwrap_or_else(|_| "[]".to_string());
-            let domains =
-                serde_json::to_string(&rule.direct_domains).unwrap_or_else(|_| "[]".to_string());
-            let ips = serde_json::to_string(&rule.ips).unwrap_or_else(|_| "[]".to_string());
-            insert
-                .execute(rusqlite::params![
-                    rule.id,
-                    rule.name,
-                    i64::from(rule.is_whitelist),
-                    pkgs,
-                    i64::from(rule.template_domains),
-                    domains,
-                    i64::from(rule.domains_is_whitelist),
-                    i64::from(rule.ip_is_whitelist),
-                    ips,
-                ])
-                .with_context(|| format!("write routing rule {}", rule.id))?;
-        }
-    }
-    {
-        let mut insert = transaction
-            .prepare(
-                "INSERT INTO passwords (
-                    password, ip, expires_at, down_bytes, up_bytes,
-                    vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
-                    dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-                ON CONFLICT(password) DO UPDATE SET
-                    ip = excluded.ip,
-                    expires_at = excluded.expires_at,
-                    down_bytes = excluded.down_bytes,
-                    up_bytes = excluded.up_bytes,
-                    vk_hash = excluded.vk_hash,
-                    ports = excluded.ports,
-                    is_deactivated = excluded.is_deactivated,
-                    name = excluded.name,
-                    vk_hashes = excluded.vk_hashes,
-                    vk_token_enabled = excluded.vk_token_enabled,
-                    dtls_port = excluded.dtls_port,
-                    wg_port = excluded.wg_port,
-                    local_port = excluded.local_port,
-                    group_id = excluded.group_id,
-                    routing_rule_id = excluded.routing_rule_id,
-                    sub_uuid = excluded.sub_uuid,
-                    workers = excluded.workers",
-            )
-            .context("prepare passwords insert")?;
-        for (password, entry) in &db.passwords {
-            insert
-                .execute(rusqlite::params![
-                    password,
-                    entry.ip,
-                    entry.expires_at,
-                    entry.down_bytes,
-                    entry.up_bytes,
-                    entry.vk_hash,
-                    entry.ports,
-                    i64::from(entry.is_deactivated),
-                    entry.name,
-                    entry.vk_hashes,
-                    i64::from(entry.vk_token_enabled),
-                    entry.dtls_port,
-                    entry.wg_port,
-                    entry.local_port,
-                    entry.group_id,
-                    entry.routing_rule_id,
-                    entry.sub_uuid,
-                    entry.workers.map(i64::from),
-                ])
-                .with_context(|| format!("write password {}", secret_tag(password)))?;
-        }
-    }
-    for profile_id in existing_row_keys(&transaction, "SELECT id FROM local_proxy_profiles")? {
-        if !db
-            .local_proxy
-            .profiles
-            .iter()
-            .any(|profile| profile.id == profile_id)
-        {
-            transaction
-                .execute(
-                    "DELETE FROM local_proxy_profiles WHERE id = ?1",
-                    rusqlite::params![profile_id],
-                )
-                .with_context(|| format!("remove local proxy profile {profile_id}"))?;
-        }
-    }
-    {
-        let mut insert = transaction
-            .prepare(
-                "INSERT INTO local_proxy_profiles (id, sort_order, name, port, username, password)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(id) DO UPDATE SET
-                    sort_order = excluded.sort_order,
-                    name = excluded.name,
-                    port = excluded.port,
-                    username = excluded.username,
-                    password = excluded.password",
-            )
-            .context("prepare local proxy profiles insert")?;
-        for (sort_order, profile) in db.local_proxy.profiles.iter().enumerate() {
-            insert
-                .execute(rusqlite::params![
-                    profile.id,
-                    sort_order.cast_signed(),
-                    profile.name,
-                    profile.port,
-                    profile.username,
-                    profile.password,
-                ])
-                .context("write local proxy profile")?;
-        }
-    }
-    transaction
-        .execute(
-            "INSERT INTO local_proxy_state (id, active_profile_id) VALUES (1, ?1)
-             ON CONFLICT(id) DO UPDATE SET active_profile_id = excluded.active_profile_id",
-            rusqlite::params![db.local_proxy.active_profile_id],
-        )
-        .context("write local proxy state")?;
-    transaction
+    let write_txn = db.begin_write().context("initialize database tables")?;
+    write_txn
+        .open_table(META_TABLE)
+        .context("create meta table")?;
+    write_txn
+        .open_table(COUNTERS_TABLE)
+        .context("create counters table")?;
+    write_txn
+        .open_table(PASSWORDS_TABLE)
+        .context("create passwords table")?;
+    write_txn
+        .open_table(CLIENT_GROUPS_TABLE)
+        .context("create client_groups table")?;
+    write_txn
+        .open_table(ROUTING_RULES_TABLE)
+        .context("create routing_rules table")?;
+    write_txn
+        .open_table(LOCAL_PROXY_PROFILES_TABLE)
+        .context("create local_proxy_profiles table")?;
+    write_txn
+        .open_table(LOCAL_PROXY_STATE_TABLE)
+        .context("create local_proxy_state table")?;
+    write_txn
         .commit()
-        .context("commit database transaction")?;
-    Ok(())
-}
+        .context("commit database initialization")?;
 
-fn read_database_snapshot(config_dir: &Path) -> Result<Database> {
-    let connection = open_database_connection(config_dir)?;
-    let mut db = Database::default();
-    {
-        let mut meta = connection
-            .prepare("SELECT key, value FROM meta")
-            .context("prepare meta select")?;
-        let mut rows = meta.query([]).context("read meta")?;
-        while let Some(row) = rows.next()? {
-            let key: String = row.get(0).context("read meta key")?;
-            let value: String = row.get(1).context("read meta value")?;
-            match key.as_str() {
-                "main_password" => db.main_password = value,
-                "main_sub_uuid" => db.main_sub_uuid = value,
-                "main_vk_hashes" => db.main_vk_hashes = value,
-                "main_vk_token_enabled" => db.main_vk_token_enabled = value == "1",
-                "dns" => db.dns = value,
-                "dns_provider" => db.dns_provider = value,
-                "auto_restart_interval_hours" => {
-                    if let Ok(hours) = value.parse::<u8>() {
-                        db.auto_restart_interval_hours = Some(hours);
-                    }
-                }
-                "admin_id" => db.admin_id = value,
-                "bot_token" => db.bot_token = value,
-                "vk_access_token" => db.vk_access_token = value,
-                "vk_hashes" => db.vk_hashes = value,
-                "main_routing_rule_id" => db.main_routing_rule_id = value,
-                "main_workers" => {
-                    db.main_workers = value
-                        .parse::<u32>()
-                        .ok()
-                        .and_then(|w| (3..=100).contains(&w).then_some(w));
-                }
-                "logging_active" => db.logging_active = Some(value == "1"),
-                _ => {}
-            }
-        }
-    }
-    if let Ok((up_bytes, down_bytes)) = connection.query_row(
-        "SELECT main_up_bytes, main_down_bytes FROM counters WHERE id = 1",
-        [],
-        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-    ) {
-        db.main_up_bytes = up_bytes;
-        db.main_down_bytes = down_bytes;
-    }
-    {
-        let mut select = connection
-            .prepare(
-                "SELECT password, ip, expires_at, down_bytes, up_bytes,
-                        vk_hash, ports, is_deactivated, name, vk_hashes, vk_token_enabled,
-                        dtls_port, wg_port, local_port, group_id, routing_rule_id, sub_uuid, workers
-                 FROM passwords",
-            )
-            .context("prepare passwords select")?;
-        let mut rows = select.query([]).context("read passwords")?;
-        while let Some(row) = rows.next()? {
-            let password: String = row.get(0).context("read password key")?;
-            let ip: String = row.get(1).unwrap_or_default();
-            let sub_uuid: String = row.get(16).unwrap_or_default();
-            let workers: Option<u32> = row
-                .get::<_, Option<u32>>(17)
-                .ok()
-                .flatten()
-                .filter(|w| (3..=100).contains(w));
-            let entry = PasswordEntry {
-                ip,
-                expires_at: row.get(2).context("read password expires_at")?,
-                down_bytes: row.get(3).context("read password down_bytes")?,
-                up_bytes: row.get(4).context("read password up_bytes")?,
-                vk_hash: row.get(5).context("read password vk_hash")?,
-                ports: row.get(6).context("read password ports")?,
-                is_deactivated: row
-                    .get::<_, i64>(7)
-                    .context("read password is_deactivated")?
-                    != 0,
-                name: row.get(8).context("read password name")?,
-                vk_hashes: row.get(9).context("read password vk_hashes")?,
-                vk_token_enabled: row
-                    .get::<_, i64>(10)
-                    .context("read password vk_token_enabled")?
-                    != 0,
-                dtls_port: row.get(11).context("read password dtls_port")?,
-                wg_port: row.get(12).context("read password wg_port")?,
-                local_port: row.get(13).context("read password local_port")?,
-                group_id: row.get(14).unwrap_or_default(),
-                routing_rule_id: row.get(15).unwrap_or_default(),
-                sub_uuid,
-                workers,
-            };
-            db.passwords.insert(password, entry);
-        }
-        let mut names_by_group: std::collections::HashMap<
-            String,
-            std::collections::HashSet<String>,
-        > = std::collections::HashMap::new();
-        for (pass, entry) in &mut db.passwords {
-            if pass == &db.main_password {
-                if entry.name.trim().is_empty() || entry.name == "Главный пароль" {
-                    entry.name = "Владелец".to_string();
-                }
-                continue;
-            }
-            let group_key = entry.group_id.trim().to_string();
-            let group_names = names_by_group.entry(group_key).or_default();
-            let trimmed = entry.name.trim();
-            if trimmed.is_empty() || group_names.contains(&trimmed.to_lowercase()) {
-                let new_name = generate_unique_client_name(
-                    group_names.iter().map(std::string::String::as_str),
-                );
-                group_names.insert(new_name.to_lowercase());
-                entry.name = new_name;
-            } else {
-                group_names.insert(trimmed.to_lowercase());
-                entry.name = trimmed.to_string();
-            }
-        }
-    }
-    {
-        let mut select = connection
-            .prepare("SELECT id, name, routing_rule_id, admin_uuid, sub_uuid, workers, vk_token, vk_hashes FROM client_groups")
-            .context("prepare client_groups select")?;
-        let mut rows = select.query([]).context("read client_groups")?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0).context("read group id")?;
-            let name: String = row.get(1).context("read group name")?;
-            let routing_rule_id: String = row.get(2).unwrap_or_default();
-            let admin_uuid: String = row.get(3).unwrap_or_default();
-            let mut sub_uuid: String = row.get(4).unwrap_or_default();
-            if sub_uuid.trim().is_empty() {
-                sub_uuid = random_uuid_v4();
-            }
-            let workers: Option<u32> = row
-                .get::<_, Option<u32>>(5)
-                .ok()
-                .flatten()
-                .filter(|w| (3..=100).contains(w));
-            let vk_token: Option<String> = row.get(6).ok().flatten();
-            let vk_hashes: Option<String> = row.get(7).ok().flatten();
-            db.groups.insert(
-                id.clone(),
-                ClientGroup {
-                    id,
-                    name,
-                    routing_rule_id,
-                    admin_uuid,
-                    sub_uuid,
-                    workers,
-                    vk_token,
-                    vk_hashes,
-                },
-            );
-        }
-    }
-    {
-        let mut select = connection
-            .prepare(
-                "SELECT id, name, is_whitelist, packages_json, template_domains, direct_domains,
-                        domains_is_whitelist, ip_is_whitelist, ips_json
-                 FROM routing_rules",
-            )
-            .context("prepare routing_rules select")?;
-        let mut rows = select.query([]).context("read routing_rules")?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0).context("read rule id")?;
-            let name: String = row.get(1).context("read rule name")?;
-            let is_whitelist: bool = row.get::<_, i64>(2).context("read rule is_whitelist")? != 0;
-            let pkgs_str: String = row.get(3).unwrap_or_default();
-            let template_domains: bool = row.get::<_, i64>(4).unwrap_or(0) != 0;
-            let domains_str: String = row.get(5).unwrap_or_default();
-            let domains_is_whitelist: bool = row.get::<_, i64>(6).unwrap_or(0) != 0;
-            let ip_is_whitelist: bool = row.get::<_, i64>(7).unwrap_or(0) != 0;
-            let ips_str: String = row.get(8).unwrap_or_default();
-            let packages: Vec<String> = serde_json::from_str(&pkgs_str).unwrap_or_default();
-            let direct_domains: Vec<String> =
-                serde_json::from_str(&domains_str).unwrap_or_default();
-            let ips: Vec<String> = serde_json::from_str(&ips_str).unwrap_or_default();
-            db.routing_rules.insert(
-                id.clone(),
-                RoutingRule {
-                    id,
-                    name,
-                    is_whitelist,
-                    packages,
-                    template_domains,
-                    direct_domains,
-                    domains_is_whitelist,
-                    ip_is_whitelist,
-                    ips,
-                },
-            );
-        }
-    }
-    {
-        let mut select = connection
-            .prepare(
-                "SELECT id, name, port, username, password
-                 FROM local_proxy_profiles ORDER BY sort_order",
-            )
-            .context("prepare local proxy profiles select")?;
-        let mut rows = select.query([]).context("read local proxy profiles")?;
-        while let Some(row) = rows.next()? {
-            db.local_proxy.profiles.push(LocalProxyProfile {
-                id: row.get(0).context("read profile id")?,
-                name: row.get(1).context("read profile name")?,
-                port: row.get(2).context("read profile port")?,
-                username: row.get(3).context("read profile username")?,
-                password: row.get(4).context("read profile password")?,
-            });
-        }
-    }
-    if let Ok(active_profile_id) = connection.query_row(
-        "SELECT active_profile_id FROM local_proxy_state WHERE id = 1",
-        [],
-        |row| row.get::<_, String>(0),
-    ) {
-        db.local_proxy.active_profile_id = active_profile_id;
-    }
-    db.local_proxy.normalize();
-    db.bot_token.clear();
-    db.admin_id.clear();
     Ok(db)
 }
 
-pub fn load_database(config_dir: &Path) -> Result<Database> {
-    let _guard = DATABASE_SAVE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if config_dir.join(DATABASE_FILE).exists() {
-        let mut db = read_database_snapshot(config_dir)?;
-        repair_loaded_database(config_dir, &mut db)?;
-        Ok(db)
-    } else {
-        Ok(Database::default())
-    }
+pub fn load_database(database: &redb::Database) -> Result<Database> {
+    let mut db = Database::read_from(database)?;
+    repair_loaded_database(database, &mut db)?;
+    Ok(db)
 }
 
-fn repair_loaded_database(config_dir: &Path, db: &mut Database) -> Result<()> {
+#[derive(Serialize, Deserialize)]
+struct LocalProxyProfileRow {
+    sort_order: usize,
+    profile: LocalProxyProfile,
+}
+
+fn encode_json<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
+    serde_json::to_vec(value).with_context(|| format!("serialize {what}"))
+}
+
+fn decode_json<'a, T: Deserialize<'a>>(encoded: &'a [u8], what: &str) -> Result<T> {
+    serde_json::from_slice(encoded).with_context(|| format!("deserialize {what}"))
+}
+
+fn remove_stale_keys<V: redb::Value + 'static>(
+    table: &mut redb::Table<'_, &str, V>,
+    keep: impl Fn(&str) -> bool,
+) -> Result<()> {
+    let mut stale = Vec::new();
+    for item in table.iter().context("iterate table keys")? {
+        let (key, _) = item.context("read table key")?;
+        if !keep(key.value()) {
+            stale.push(key.value().to_owned());
+        }
+    }
+    for key in stale {
+        table
+            .remove(key.as_str())
+            .with_context(|| format!("remove stale row {key}"))?;
+    }
+    Ok(())
+}
+
+fn has_format_version(database: &redb::Database) -> Result<bool> {
+    let read_txn = database.begin_read().context("begin read transaction")?;
+    let meta = read_txn.open_table(META_TABLE).context("open meta table")?;
+    Ok(meta
+        .get(FORMAT_VERSION_KEY)
+        .context("read format version")?
+        .is_some())
+}
+
+fn write_database_snapshot(database: &redb::Database, db: &Database) -> Result<()> {
+    let mut write_txn = database
+        .begin_write()
+        .context("begin database transaction")?;
+    write_txn
+        .set_durability(redb::Durability::Immediate)
+        .context("set immediate durability")?;
+    {
+        let mut meta = write_txn
+            .open_table(META_TABLE)
+            .context("open meta table")?;
+        meta.insert(FORMAT_VERSION_KEY, FORMAT_VERSION)
+            .context("write format version")?;
+        for (key, value) in [
+            ("main_password", db.main_password.as_str()),
+            ("main_sub_uuid", db.main_sub_uuid.as_str()),
+            ("main_vk_hashes", db.main_vk_hashes.as_str()),
+            (
+                "main_vk_token_enabled",
+                if db.main_vk_token_enabled { "1" } else { "0" },
+            ),
+            ("dns", db.dns.as_str()),
+            ("dns_provider", db.dns_provider.as_str()),
+            ("admin_id", db.admin_id.as_str()),
+            ("bot_token", db.bot_token.as_str()),
+            ("vk_access_token", db.vk_access_token.as_str()),
+            ("vk_hashes", db.vk_hashes.as_str()),
+            ("main_routing_rule_id", db.main_routing_rule_id.as_str()),
+        ] {
+            meta.insert(key, value)
+                .with_context(|| format!("write meta {key}"))?;
+        }
+        for (key, value) in [
+            (
+                "auto_restart_interval_hours",
+                db.auto_restart_interval_hours
+                    .map(|hours| hours.to_string()),
+            ),
+            ("main_workers", db.main_workers.map(|w| w.to_string())),
+            (
+                "logging_active",
+                db.logging_active
+                    .map(|active| if active { "1" } else { "0" }.to_owned()),
+            ),
+        ] {
+            match value {
+                Some(value) => meta
+                    .insert(key, value.as_str())
+                    .with_context(|| format!("write meta {key}"))?,
+                None => meta
+                    .remove(key)
+                    .with_context(|| format!("clear meta {key}"))?,
+            };
+        }
+    }
+    {
+        let mut counters = write_txn
+            .open_table(COUNTERS_TABLE)
+            .context("open counters table")?;
+        counters
+            .insert(MAIN_TRAFFIC_KEY, db.main_traffic_counters)
+            .context("write main traffic counters")?;
+    }
+    {
+        let mut passwords = write_txn
+            .open_table(PASSWORDS_TABLE)
+            .context("open passwords table")?;
+        remove_stale_keys(&mut passwords, |password| {
+            db.passwords.contains_key(password)
+        })
+        .context("remove stale passwords")?;
+        for (password, entry) in &db.passwords {
+            let encoded = encode_json(entry, "password entry")?;
+            passwords
+                .insert(password.as_str(), encoded.as_slice())
+                .with_context(|| format!("write password {}", secret_tag(password)))?;
+        }
+    }
+    {
+        let mut groups = write_txn
+            .open_table(CLIENT_GROUPS_TABLE)
+            .context("open client_groups table")?;
+        remove_stale_keys(&mut groups, |id| db.groups.contains_key(id))
+            .context("remove stale client groups")?;
+        for group in db.groups.values() {
+            let encoded = encode_json(group, "client group")?;
+            groups
+                .insert(group.id.as_str(), encoded.as_slice())
+                .with_context(|| format!("write group {}", group.id))?;
+        }
+    }
+    {
+        let mut rules = write_txn
+            .open_table(ROUTING_RULES_TABLE)
+            .context("open routing_rules table")?;
+        remove_stale_keys(&mut rules, |id| db.routing_rules.contains_key(id))
+            .context("remove stale routing rules")?;
+        for (id, rule) in &db.routing_rules {
+            let encoded = encode_json(rule, "routing rule")?;
+            rules
+                .insert(id.as_str(), encoded.as_slice())
+                .with_context(|| format!("write routing rule {}", id))?;
+        }
+    }
+    {
+        let mut profiles = write_txn
+            .open_table(LOCAL_PROXY_PROFILES_TABLE)
+            .context("open local_proxy_profiles table")?;
+        remove_stale_keys(&mut profiles, |id| {
+            db.local_proxy
+                .profiles
+                .iter()
+                .any(|profile| profile.id == id)
+        })
+        .context("remove stale local proxy profiles")?;
+        for (sort_order, profile) in db.local_proxy.profiles.iter().enumerate() {
+            let encoded = encode_json(
+                &LocalProxyProfileRow {
+                    sort_order,
+                    profile: profile.clone(),
+                },
+                "local proxy profile",
+            )?;
+            profiles
+                .insert(profile.id.as_str(), encoded.as_slice())
+                .with_context(|| format!("write local proxy profile {}", profile.id))?;
+        }
+    }
+    {
+        let mut state = write_txn
+            .open_table(LOCAL_PROXY_STATE_TABLE)
+            .context("open local_proxy_state table")?;
+        state
+            .insert(
+                ACTIVE_PROFILE_KEY,
+                db.local_proxy.active_profile_id.as_str(),
+            )
+            .context("write active local proxy profile")?;
+    }
+    write_txn.commit().context("commit database transaction")?;
+    Ok(())
+}
+
+fn repair_loaded_database(database: &redb::Database, db: &mut Database) -> Result<()> {
     const LOG_LIMIT: usize = 16;
     let repairs = db.repair_stale_password_bindings();
     if repairs.is_empty() {
         return Ok(());
     }
-    let mut connection = open_database_connection(config_dir)?;
-    write_database_snapshot(&mut connection, db)?;
+    write_database_snapshot(database, db)?;
     let shown = repairs
         .iter()
         .take(LOG_LIMIT)
@@ -1557,69 +1215,71 @@ fn repair_loaded_database(config_dir: &Path, db: &mut Database) -> Result<()> {
     } else {
         String::new()
     };
-    eprintln!(
-        "[DB] WARN repaired {} stale password binding change(s) in {DATABASE_FILE}: {shown}{suffix}",
-        repairs.len()
-    );
+    if has_format_version(database)? {
+        eprintln!(
+            "[DB] WARN repaired {} stale password binding change(s) in {DATABASE_FILE}: {shown}{suffix}",
+            repairs.len()
+        );
+    } else {
+        eprintln!("[DB] initialized fresh {DATABASE_FILE}");
+    }
     Ok(())
 }
 
-fn persist_database_update(
-    config_dir: &Path,
-    connection: &mut Option<Connection>,
-    update: PersistenceUpdate,
-) -> Result<()> {
-    let _guard = DATABASE_SAVE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if connection.is_none() {
-        *connection = Some(open_database_connection(config_dir)?);
-    }
-    let connection = connection
-        .as_mut()
-        .expect("database connection initialized");
+fn persist_database_update(database: &redb::Database, update: PersistenceUpdate) -> Result<()> {
     match update {
-        PersistenceUpdate::Snapshot(snapshot) => write_database_snapshot(connection, &snapshot),
-        PersistenceUpdate::Traffic(traffic) => write_traffic(connection, &traffic),
+        PersistenceUpdate::Snapshot(snapshot) => write_database_snapshot(database, &snapshot),
+        PersistenceUpdate::Traffic(traffic) => write_traffic(database, &traffic),
     }
 }
 
-pub fn save_database(config_dir: &Path, db: &Database) -> Result<()> {
-    let _guard = DATABASE_SAVE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut connection = open_database_connection(config_dir)?;
-    write_database_snapshot(&mut connection, db)
+pub fn save_database(database: &redb::Database, db: &Database) -> Result<()> {
+    write_database_snapshot(database, db)
 }
 
-fn write_traffic(connection: &mut Connection, traffic: &TrafficSnapshot) -> Result<()> {
+fn write_traffic(database: &redb::Database, traffic: &TrafficSnapshot) -> Result<()> {
     if traffic.is_empty() {
         return Ok(());
     }
-    let transaction = connection
-        .transaction()
+    let mut write_txn = database
+        .begin_write()
         .context("begin traffic persistence transaction")?;
-
+    write_txn
+        .set_durability(redb::Durability::Immediate)
+        .context("set immediate durability")?;
     if let Some(main) = traffic.main {
-        transaction
-            .execute(
-                "INSERT INTO counters (id, main_up_bytes, main_down_bytes) VALUES (1, ?1, ?2)
-                 ON CONFLICT(id) DO UPDATE SET
-                    main_up_bytes = excluded.main_up_bytes,
-                    main_down_bytes = excluded.main_down_bytes",
-                rusqlite::params![main.up_bytes, main.down_bytes],
-            )
+        let mut counters = write_txn
+            .open_table(COUNTERS_TABLE)
+            .context("open counters table")?;
+        counters
+            .insert(MAIN_TRAFFIC_KEY, main)
             .context("write main traffic counters")?;
     }
-    for (password, counters) in &traffic.passwords {
-        transaction
-            .execute(
-                "UPDATE passwords SET up_bytes = ?2, down_bytes = ?3 WHERE password = ?1",
-                rusqlite::params![password, counters.up_bytes, counters.down_bytes],
-            )
-            .with_context(|| format!("write traffic for password {}", secret_tag(password)))?;
+    {
+        let mut passwords = write_txn
+            .open_table(PASSWORDS_TABLE)
+            .context("open passwords table")?;
+        for (password, counters) in &traffic.passwords {
+            let Some(encoded) = passwords
+                .get(password.as_str())
+                .with_context(|| format!("read password {}", secret_tag(password)))?
+            else {
+                continue;
+            };
+            let mut entry: PasswordEntry = decode_json(encoded.value(), "password entry")
+                .with_context(|| format!("decode password {}", secret_tag(password)))?;
+            drop(encoded);
+            if entry.traffic_counters == *counters {
+                continue;
+            }
+            entry.traffic_counters = *counters;
+            let updated = encode_json(&entry, "password entry")?;
+            passwords
+                .insert(password.as_str(), updated.as_slice())
+                .with_context(|| format!("write traffic for password {}", secret_tag(password)))?;
+        }
     }
-    transaction
+    write_txn
         .commit()
         .context("commit traffic persistence transaction")?;
     Ok(())
@@ -1629,8 +1289,33 @@ fn write_traffic(connection: &mut Connection, traffic: &TrafficSnapshot) -> Resu
 mod tests {
     use super::{
         Database, DatabasePersistence, LocalProxyProfile, PasswordEntry, PersistenceQueue,
-        PersistenceUpdate, TrafficCounters, TrafficSnapshot, load_database, save_database,
+        PersistenceUpdate, TrafficCounters, TrafficSnapshot, load_database, open_database,
+        save_database,
     };
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path =
+                std::env::temp_dir().join(format!("csqtt-model-test-{}-{id}", std::process::id()));
+            fs::create_dir_all(&path).expect("create test directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn config() -> LocalProxyProfile {
         LocalProxyProfile {
@@ -1653,32 +1338,27 @@ mod tests {
 
     #[test]
     fn dns_survives_database_restart() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("csqtt-dns-test-{unique}"));
+        let dir = TestDir::new();
+        let handle = open_database(&dir.0).unwrap();
         let database = Database {
             dns: "9.9.9.9,149.112.112.112".to_owned(),
             dns_provider: "custom".to_owned(),
             ..Database::default()
         };
 
-        save_database(&directory, &database).expect("save database");
-        let restored = load_database(&directory).expect("load database");
+        save_database(&handle, &database).expect("save database");
+        handle.close().expect("close database");
+        let reopened = open_database(&dir.0).unwrap();
+        let restored = load_database(&reopened).expect("load database");
 
         assert_eq!(restored.dns, database.dns);
         assert_eq!(restored.dns_provider, database.dns_provider);
-        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
     fn vk_token_settings_and_access_flag_survive_database_restart() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("csqtt-vk-token-test-{unique}"));
+        let dir = TestDir::new();
+        let handle = open_database(&dir.0).unwrap();
         let mut database = Database {
             vk_access_token: "vk1.shared-token".to_owned(),
             ..Database::default()
@@ -1691,51 +1371,40 @@ mod tests {
             },
         );
 
-        save_database(&directory, &database).expect("save database");
-        let restored = load_database(&directory).expect("load database");
+        save_database(&handle, &database).expect("save database");
+        handle.close().expect("close database");
+        let reopened = open_database(&dir.0).unwrap();
+        let restored = load_database(&reopened).expect("load database");
 
         assert_eq!(restored.vk_access_token, "vk1.shared-token");
         assert!(restored.passwords["client-password1"].vk_token_enabled);
-        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
     fn auto_restart_interval_defaults_to_disabled_and_persists_disabled() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("csqtt-auto-restart-test-{unique}"));
+        let dir = TestDir::new();
+        let handle = open_database(&dir.0).unwrap();
 
-        let database = Database::default();
+        let database = Database {
+            auto_restart_interval_hours: None,
+            ..Database::default()
+        };
         assert_eq!(database.auto_restart_interval_hours(), 0);
-        save_database(&directory, &database).expect("save default interval");
+        save_database(&handle, &database).expect("save default interval");
 
-        let connection = rusqlite::Connection::open(directory.join(super::DATABASE_FILE)).unwrap();
-        connection
-            .execute(
-                "DELETE FROM meta WHERE key = 'auto_restart_interval_hours'",
-                [],
-            )
-            .unwrap();
-        drop(connection);
-        let mut restored = load_database(&directory).expect("load old sqlite database");
+        let mut restored = load_database(&handle).expect("load snapshot without interval");
         assert_eq!(restored.auto_restart_interval_hours(), 0);
 
         restored.set_auto_restart_interval_hours(0);
-        save_database(&directory, &restored).expect("save disabled interval");
-        let disabled = load_database(&directory).expect("load disabled interval");
+        save_database(&handle, &restored).expect("save disabled interval");
+        let disabled = load_database(&handle).expect("load disabled interval");
         assert_eq!(disabled.auto_restart_interval_hours(), 0);
-        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
     fn load_repairs_stale_passwords_and_assigns_ip() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("csqtt-binding-repair-{unique}"));
+        let dir = TestDir::new();
+        let handle = open_database(&dir.0).unwrap();
         let mut database = Database {
             main_password: "short".to_owned(),
             ..Database::default()
@@ -1747,18 +1416,17 @@ mod tests {
                 ..PasswordEntry::default()
             },
         );
-        save_database(&directory, &database).unwrap();
+        save_database(&handle, &database).unwrap();
 
-        let restored = load_database(&directory).unwrap();
+        let restored = load_database(&handle).unwrap();
         assert_eq!(restored.main_password, "short");
         assert!(restored.passwords.contains_key("old8pass"));
         let entry = &restored.passwords["old8pass"];
         assert_eq!(entry.ip, "10.66.67.3");
 
-        let reloaded = load_database(&directory).unwrap();
+        let reloaded = load_database(&handle).unwrap();
         assert_eq!(reloaded.main_password, restored.main_password);
         assert_eq!(reloaded.passwords["old8pass"].ip, "10.66.67.3");
-        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -1772,8 +1440,7 @@ mod tests {
                 down_bytes: 2,
             },
         );
-        let (first_revision, start_first) = queue.submit_traffic(first);
-        assert!(start_first);
+        let first_revision = queue.submit_traffic(first);
         let mut second = TrafficSnapshot::default();
         second.passwords.insert(
             "second".to_owned(),
@@ -1782,8 +1449,7 @@ mod tests {
                 down_bytes: 4,
             },
         );
-        let (second_revision, start_second) = queue.submit_traffic(second);
-        assert!(!start_second);
+        let second_revision = queue.submit_traffic(second);
         assert!(second_revision > first_revision);
         let Some((pending_revision, PersistenceUpdate::Traffic(pending))) = queue.take_pending()
         else {
@@ -1802,9 +1468,12 @@ mod tests {
     #[test]
     fn persistence_snapshot_supersedes_queued_traffic() {
         let mut queue = PersistenceQueue::default();
-        let (traffic_revision, _) = queue.submit_traffic(TrafficSnapshot::default());
-        let (snapshot_revision, _) = queue.submit_snapshot(Database {
-            main_up_bytes: 42,
+        let traffic_revision = queue.submit_traffic(TrafficSnapshot::default());
+        let snapshot_revision = queue.submit_snapshot(Database {
+            main_traffic_counters: TrafficCounters {
+                up_bytes: 42,
+                down_bytes: 0,
+            },
             ..Database::default()
         });
         assert!(snapshot_revision > traffic_revision);
@@ -1812,54 +1481,56 @@ mod tests {
             panic!("expected latest database snapshot");
         };
         assert_eq!(revision, snapshot_revision);
-        assert_eq!(snapshot.main_up_bytes, 42);
+        assert_eq!(snapshot.main_traffic_counters.up_bytes, 42);
     }
 
     #[tokio::test]
     async fn database_persistence_finishes_with_latest_coalesced_snapshot() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("csqtt-persistence-test-{unique}"));
-        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let dir = TestDir::new();
+        let persistence = DatabasePersistence::new(open_database(&dir.0).unwrap()).unwrap();
         let mut final_revision = 0;
         for mutation in 1..=512 {
             final_revision = persistence.submit(Database {
-                main_up_bytes: mutation,
+                main_traffic_counters: TrafficCounters {
+                    up_bytes: mutation,
+                    down_bytes: 0,
+                },
                 ..Database::default()
             });
         }
         persistence.wait(final_revision).await.unwrap();
-        let restored = load_database(&directory).unwrap();
-        assert_eq!(restored.main_up_bytes, 512);
-        let _ = std::fs::remove_dir_all(directory);
+        persistence.shutdown().unwrap();
+
+        let handle = open_database(&dir.0).unwrap();
+        let restored = load_database(&handle).unwrap();
+        assert_eq!(restored.main_traffic_counters.up_bytes, 512);
     }
 
     #[tokio::test]
     async fn traffic_persistence_updates_only_changed_counter_rows() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("csqtt-traffic-test-{unique}"));
+        let dir = TestDir::new();
+        let handle = open_database(&dir.0).unwrap();
         let mut database = Database {
-            main_up_bytes: 1,
-            main_down_bytes: 2,
+            main_traffic_counters: TrafficCounters {
+                up_bytes: 1,
+                down_bytes: 2,
+            },
             ..Database::default()
         };
         database.passwords.insert(
             "client-password1".to_owned(),
             PasswordEntry {
                 ip: "10.66.67.3".to_owned(),
-                up_bytes: 3,
-                down_bytes: 4,
+                traffic_counters: TrafficCounters {
+                    up_bytes: 3,
+                    down_bytes: 4,
+                },
                 ..PasswordEntry::default()
             },
         );
-        save_database(&directory, &database).unwrap();
+        save_database(&handle, &database).unwrap();
 
-        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let persistence = DatabasePersistence::new(handle).unwrap();
         let mut traffic = TrafficSnapshot {
             main: Some(TrafficCounters {
                 up_bytes: 101,
@@ -1876,26 +1547,31 @@ mod tests {
         );
         let revision = persistence.submit_traffic(traffic);
         persistence.wait(revision).await.unwrap();
+        persistence.shutdown().unwrap();
 
-        let restored = load_database(&directory).unwrap();
+        let reopened = open_database(&dir.0).unwrap();
+        let restored = load_database(&reopened).unwrap();
         assert_eq!(
-            (restored.main_up_bytes, restored.main_down_bytes),
+            (
+                restored.main_traffic_counters.up_bytes,
+                restored.main_traffic_counters.down_bytes
+            ),
             (101, 102)
         );
         let password = restored.passwords.get("client-password1").unwrap();
-        assert_eq!((password.up_bytes, password.down_bytes), (103, 104));
-        let _ = std::fs::remove_dir_all(directory);
+        assert_eq!(
+            (
+                password.traffic_counters.up_bytes,
+                password.traffic_counters.down_bytes
+            ),
+            (103, 104)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_database_mutations_persist_the_highest_revision() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory =
-            std::env::temp_dir().join(format!("csqtt-persistence-stress-test-{unique}"));
-        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let dir = TestDir::new();
+        let persistence = DatabasePersistence::new(open_database(&dir.0).unwrap()).unwrap();
         let database = std::sync::Arc::new(tokio::sync::Mutex::new(Database::default()));
         let final_revision = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let mut tasks = tokio::task::JoinSet::new();
@@ -1906,7 +1582,8 @@ mod tests {
             tasks.spawn(async move {
                 for _ in 0..256 {
                     let mut database = database.lock().await;
-                    database.main_up_bytes = database.main_up_bytes.saturating_add(1);
+                    database.main_traffic_counters.up_bytes =
+                        database.main_traffic_counters.up_bytes.saturating_add(1);
                     let revision = persistence.submit(database.clone());
                     drop(database);
                     final_revision.fetch_max(revision, std::sync::atomic::Ordering::AcqRel);
@@ -1918,19 +1595,17 @@ mod tests {
         }
         let final_revision = final_revision.load(std::sync::atomic::Ordering::Acquire);
         persistence.wait(final_revision).await.unwrap();
-        let restored = load_database(&directory).unwrap();
-        assert_eq!(restored.main_up_bytes, 4096);
-        let _ = std::fs::remove_dir_all(directory);
+        persistence.shutdown().unwrap();
+
+        let handle = open_database(&dir.0).unwrap();
+        let restored = load_database(&handle).unwrap();
+        assert_eq!(restored.main_traffic_counters.up_bytes, 4096);
     }
 
     #[tokio::test]
     async fn client_group_vk_settings_persist_across_restarts() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("csqtt-group-vk-test-{unique}"));
-        let persistence = DatabasePersistence::new(directory.clone()).unwrap();
+        let dir = TestDir::new();
+        let persistence = DatabasePersistence::new(open_database(&dir.0).unwrap()).unwrap();
         let mut db = Database::default();
         let group_id = "group-123".to_string();
         db.groups.insert(
@@ -1948,8 +1623,10 @@ mod tests {
         );
         let revision = persistence.submit(db);
         persistence.wait(revision).await.unwrap();
+        persistence.shutdown().unwrap();
 
-        let restored = load_database(&directory).unwrap();
+        let handle = open_database(&dir.0).unwrap();
+        let restored = load_database(&handle).unwrap();
         let restored_group = restored.groups.get(&group_id).expect("group should exist");
         assert_eq!(restored_group.name, "Test Group");
         assert_eq!(restored_group.admin_uuid, "admin-uuid-456");
@@ -1962,7 +1639,6 @@ mod tests {
             restored_group.vk_hashes.as_deref(),
             Some("group_hash_1,group_hash_2")
         );
-        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
@@ -2058,12 +1734,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_password_and_ip_database_persistence() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("csqtt-pass-ip-test-{unique}"));
-        let persistence = super::DatabasePersistence::new(directory.clone()).unwrap();
+        let dir = TestDir::new();
+        let persistence = super::DatabasePersistence::new(open_database(&dir.0).unwrap()).unwrap();
         let mut db = super::Database {
             main_password: "owner12345678901".to_string(),
             ..super::Database::default()
@@ -2078,68 +1750,179 @@ mod tests {
         );
         let revision = persistence.submit(db);
         persistence.wait(revision).await.unwrap();
+        persistence.shutdown().unwrap();
 
-        let restored = super::load_database(&directory).unwrap();
+        let handle = open_database(&dir.0).unwrap();
+        let restored = super::load_database(&handle).unwrap();
         assert_eq!(restored.main_password, "owner12345678901");
         let slot = restored
             .passwords
             .get("slot123456789012")
             .expect("slot must exist");
         assert_eq!(slot.ip, "10.66.67.55");
-        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[tokio::test]
+    async fn persistence_shutdown_closes_database_idempotently() {
+        let dir = TestDir::new();
+        let persistence = DatabasePersistence::new(open_database(&dir.0).unwrap()).unwrap();
+        let revision = persistence.submit(Database {
+            dns: "203.0.113.1".to_owned(),
+            ..Database::default()
+        });
+        persistence.wait(revision).await.unwrap();
+
+        persistence.shutdown().expect("first shutdown");
+        persistence.shutdown().expect("repeated shutdown");
+
+        let handle = open_database(&dir.0).expect("reopen database");
+        let restored = load_database(&handle).expect("load database");
+        assert_eq!(restored.dns, "203.0.113.1");
     }
 
     #[test]
-    fn test_legacy_slot_migration_sets_vladilets() {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!("csqtt-vladilets-test-{unique}"));
-        std::fs::create_dir_all(&directory).unwrap();
+    fn load_preserves_stored_password_names() {
+        let dir = TestDir::new();
+        let handle = open_database(&dir.0).unwrap();
 
-        let conn = rusqlite::Connection::open(directory.join("csqtt.db")).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-             CREATE TABLE passwords (
-                 password TEXT PRIMARY KEY,
-                 ip TEXT NOT NULL DEFAULT '',
-                 expires_at INTEGER NOT NULL DEFAULT 0,
-                 down_bytes INTEGER NOT NULL DEFAULT 0,
-                 up_bytes INTEGER NOT NULL DEFAULT 0,
-                 vk_hash TEXT NOT NULL DEFAULT '',
-                 ports TEXT NOT NULL DEFAULT '',
-                 is_deactivated INTEGER NOT NULL DEFAULT 0,
-                 name TEXT NOT NULL DEFAULT '',
-                 vk_hashes TEXT NOT NULL DEFAULT '',
-                 vk_token_enabled INTEGER NOT NULL DEFAULT 0,
-                 dtls_port INTEGER NOT NULL DEFAULT 0,
-                 wg_port INTEGER NOT NULL DEFAULT 0,
-                 local_port INTEGER NOT NULL DEFAULT 0,
-                 group_id TEXT NOT NULL DEFAULT '',
-                 routing_rule_id TEXT NOT NULL DEFAULT '',
-                 sub_uuid TEXT NOT NULL DEFAULT '',
-                 workers INTEGER DEFAULT NULL
-             );
-             INSERT INTO meta (key, value) VALUES ('main_password', 'main123456789012');
-             INSERT INTO passwords (password, name) VALUES ('main123456789012', 'Главный пароль');
-             INSERT INTO passwords (password, name) VALUES ('client1234567890', 'Клиент');",
-        )
-        .unwrap();
-        drop(conn);
+        let mut initial = Database {
+            main_password: "main123456789012".to_owned(),
+            ..Database::default()
+        };
+        initial.passwords.insert(
+            "main123456789012".to_owned(),
+            PasswordEntry {
+                name: "Главный пароль".to_owned(),
+                ..PasswordEntry::default()
+            },
+        );
+        initial.passwords.insert(
+            "client1234567890".to_owned(),
+            PasswordEntry {
+                name: "Клиент".to_owned(),
+                ..PasswordEntry::default()
+            },
+        );
+        save_database(&handle, &initial).unwrap();
 
-        let db = super::load_database(&directory).unwrap();
-        let owner = db
-            .passwords
-            .get("main123456789012")
-            .expect("owner slot exists");
-        assert_eq!(owner.name, "Владелец");
+        let db = load_database(&handle).unwrap();
+        assert_eq!(db.passwords["main123456789012"].name, "Главный пароль");
+        assert_eq!(db.passwords["client1234567890"].name, "Клиент");
+        assert_eq!(db.passwords["client1234567890"].ip, "10.66.67.3");
+    }
 
-        let participant = db
-            .passwords
-            .get("client1234567890")
-            .expect("participant slot exists");
-        assert_eq!(participant.ip, "10.66.67.3");
-        let _ = std::fs::remove_dir_all(directory);
+    #[test]
+    fn normalized_tables_round_trip_all_entities() {
+        use super::{ClientGroup, LocalProxyProfile, LocalProxyState, RoutingRule};
+
+        let dir = TestDir::new();
+        let handle = open_database(&dir.0).unwrap();
+        let mut database = Database {
+            main_password: "main123456789012".to_owned(),
+            dns: "9.9.9.9".to_owned(),
+            dns_provider: "custom".to_owned(),
+            vk_access_token: "vk1.token".to_owned(),
+            vk_hashes: "hash1".to_owned(),
+            main_traffic_counters: TrafficCounters {
+                up_bytes: 11,
+                down_bytes: 22,
+            },
+            logging_active: Some(true),
+            local_proxy: LocalProxyState {
+                active_profile_id: "profile-b".to_owned(),
+                profiles: vec![
+                    LocalProxyProfile {
+                        id: "profile-a".to_owned(),
+                        name: "A".to_owned(),
+                        port: 45000,
+                        username: String::new(),
+                        password: String::new(),
+                    },
+                    LocalProxyProfile {
+                        id: "profile-b".to_owned(),
+                        name: "B".to_owned(),
+                        port: 45001,
+                        username: "user".to_owned(),
+                        password: "secret".to_owned(),
+                    },
+                ],
+            },
+            ..Database::default()
+        };
+        database.set_auto_restart_interval_hours(12);
+        database.main_workers = Some(10);
+        database.passwords.insert(
+            "client1234567890".to_owned(),
+            PasswordEntry {
+                ip: "10.66.67.3".to_owned(),
+                name: "Клиент".to_owned(),
+                expires_at: 123_456,
+                traffic_counters: TrafficCounters {
+                    up_bytes: 33,
+                    down_bytes: 44,
+                },
+                ..PasswordEntry::default()
+            },
+        );
+        database.groups.insert(
+            "group-1".to_owned(),
+            ClientGroup {
+                id: "group-1".to_owned(),
+                name: "Группа".to_owned(),
+                routing_rule_id: "rule-1".to_owned(),
+                sub_uuid: "sub-1".to_owned(),
+                workers: Some(5),
+                vk_token: Some("group-token".to_owned()),
+                vk_hashes: Some("group-hash".to_owned()),
+                ..ClientGroup::default()
+            },
+        );
+        database.routing_rules.insert(
+            "rule-1".to_owned(),
+            RoutingRule {
+                name: "Правило".to_owned(),
+                is_whitelist: true,
+                packages: vec!["com.example.app".to_owned()],
+                template_domains: true,
+                direct_domains: vec!["example.org".to_owned()],
+                domains_is_whitelist: true,
+                ip_is_whitelist: false,
+                ips: vec!["1.2.3.4".to_owned()],
+            },
+        );
+        save_database(&handle, &database).unwrap();
+
+        let restored = load_database(&handle).unwrap();
+        assert_eq!(restored.main_password, database.main_password);
+        assert_eq!(restored.dns, database.dns);
+        assert_eq!(restored.dns_provider, database.dns_provider);
+        assert_eq!(restored.vk_access_token, database.vk_access_token);
+        assert_eq!(restored.vk_hashes, database.vk_hashes);
+        assert_eq!(restored.auto_restart_interval_hours, Some(12));
+        assert_eq!(restored.main_workers, Some(10));
+        assert_eq!(restored.logging_active, Some(true));
+        assert_eq!(
+            restored.main_traffic_counters,
+            database.main_traffic_counters
+        );
+        let password = &restored.passwords["client1234567890"];
+        let expected_password = &database.passwords["client1234567890"];
+        assert_eq!(password.ip, expected_password.ip);
+        assert_eq!(password.name, expected_password.name);
+        assert_eq!(password.expires_at, expected_password.expires_at);
+        assert_eq!(
+            password.traffic_counters,
+            expected_password.traffic_counters
+        );
+        assert_eq!(restored.groups["group-1"], database.groups["group-1"]);
+        assert_eq!(
+            restored.routing_rules["rule-1"],
+            database.routing_rules["rule-1"]
+        );
+        assert_eq!(
+            restored.local_proxy.active_profile_id,
+            database.local_proxy.active_profile_id
+        );
+        assert_eq!(restored.local_proxy.profiles, database.local_proxy.profiles);
     }
 }

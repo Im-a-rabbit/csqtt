@@ -46,7 +46,7 @@ use clap::{
 use dashmap::DashMap;
 use model::{
     DEFAULT_AUTO_RESTART_INTERVAL_HOURS, Database, DatabasePersistence, load_database, now,
-    random_password, save_database,
+    open_database, random_password, save_database,
 };
 use protocol::Session;
 use std::{
@@ -387,7 +387,6 @@ async fn async_main(args: ArgsInner) -> Result<()> {
             });
     }
 
-    // FIX: избыточно.
     std::fs::create_dir_all(&args.config_dir)?;
     std::fs::set_permissions(&args.config_dir, std::fs::Permissions::from_mode(0o700))?;
 
@@ -403,7 +402,8 @@ async fn async_main(args: ArgsInner) -> Result<()> {
         Err(_) => eprintln!("[PROXY] startup policy cleanup timed out"),
     }
 
-    let mut db = load_database(&args.config_dir)?;
+    let database = open_database(&args.config_dir)?;
+    let mut db = load_database(&database)?;
     db.admin_id.clear();
     db.bot_token.clear();
     db.web_sessions.clear();
@@ -459,7 +459,7 @@ async fn async_main(args: ArgsInner) -> Result<()> {
         args.web_pass
     };
 
-    save_database(&args.config_dir, &db)?;
+    save_database(&database, &db)?;
     if overrides_path.exists() {
         std::fs::remove_file(&overrides_path).with_context(|| {
             format!(
@@ -478,7 +478,7 @@ async fn async_main(args: ArgsInner) -> Result<()> {
     let initial_public_ip = args.public_ip.trim().to_string();
     let public_ip_arc = Arc::new(RwLock::new(initial_public_ip));
     let app = Arc::new(App {
-        db_persistence: DatabasePersistence::new(args.config_dir.clone())?,
+        db_persistence: DatabasePersistence::new(database)?,
         db: RwLock::new(db),
         dns: RwLock::new(runtime_dns.clone()),
         startup_main_password,
@@ -694,6 +694,10 @@ async fn async_main(args: ArgsInner) -> Result<()> {
         Ok(Err(error)) => eprintln!("[DB] final save: {error:#}"),
         Err(_) => eprintln!("[DB] final save timed out"),
         Ok(Ok(())) => {}
+    }
+
+    if let Err(error) = app.db_persistence.shutdown() {
+        eprintln!("[DB] close failed: {error:#}");
     }
 
     protocol::drop_all_sessions(&app);
