@@ -19,6 +19,291 @@ const PASSWORD_LEN: usize = 16;
 const PASS_CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 pub const DEFAULT_AUTO_RESTART_INTERVAL_HOURS: u8 = 0;
 
+const DATABASE_FILE: &str = "csqtt.redb";
+const FORMAT_VERSION: &str = "1";
+const COMPACT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+
+const MAIN_TRAFFIC_KEY: &str = "main";
+const ACTIVE_PROFILE_KEY: &str = "active_profile_id";
+const FORMAT_VERSION_KEY: &str = "format_version";
+
+const META_TABLE: redb::TableDefinition<'_, &str, &str> = redb::TableDefinition::new("meta");
+const COUNTERS_TABLE: redb::TableDefinition<'_, &str, TrafficCounters> =
+    redb::TableDefinition::new("counters");
+const PASSWORDS_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+    redb::TableDefinition::new("passwords");
+const CLIENT_GROUPS_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+    redb::TableDefinition::new("client_groups");
+const ROUTING_RULES_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+    redb::TableDefinition::new("routing_rules");
+const LOCAL_PROXY_PROFILES_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
+    redb::TableDefinition::new("local_proxy_profiles");
+const LOCAL_PROXY_STATE_TABLE: redb::TableDefinition<'_, &str, &str> =
+    redb::TableDefinition::new("local_proxy_state");
+
+pub fn open_database(config_dir: &Path) -> Result<redb::Database> {
+    // fs::create_dir_all(config_dir)?;
+    // fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700))?;
+
+    let path = config_dir.join(DATABASE_FILE);
+    let mut db =
+        redb::Database::create(&path).with_context(|| format!("open {}", path.display()))?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod {}", path.display()))?;
+
+    let allocated = fs::metadata(&path)
+        .with_context(|| format!("stat {}", path.display()))?
+        .blocks()
+        .saturating_mul(512);
+    if allocated > COMPACT_THRESHOLD_BYTES {
+        let compacted = db
+            .compact(redb::CompactionMode::Balanced)
+            .context("compact database")?;
+        if compacted {
+            eprintln!("[DB] compacted {}", path.display());
+        }
+    }
+
+    let write_txn = db.begin_write().context("initialize database tables")?;
+    write_txn
+        .open_table(META_TABLE)
+        .context("create meta table")?;
+    write_txn
+        .open_table(COUNTERS_TABLE)
+        .context("create counters table")?;
+    write_txn
+        .open_table(PASSWORDS_TABLE)
+        .context("create passwords table")?;
+    write_txn
+        .open_table(CLIENT_GROUPS_TABLE)
+        .context("create client_groups table")?;
+    write_txn
+        .open_table(ROUTING_RULES_TABLE)
+        .context("create routing_rules table")?;
+    write_txn
+        .open_table(LOCAL_PROXY_PROFILES_TABLE)
+        .context("create local_proxy_profiles table")?;
+    write_txn
+        .open_table(LOCAL_PROXY_STATE_TABLE)
+        .context("create local_proxy_state table")?;
+    write_txn
+        .commit()
+        .context("commit database initialization")?;
+
+    Ok(db)
+}
+
+pub fn load_database(database: &redb::Database) -> Result<Database> {
+    let mut db = Database::read_from(database)?;
+    repair_loaded_database(database, &mut db)?;
+    Ok(db)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Database {
+    pub main_password: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub main_sub_uuid: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub main_vk_hashes: String,
+    pub main_vk_token_enabled: bool,
+    pub dns: String,
+    pub dns_provider: String,
+    pub auto_restart_interval_hours: Option<u8>,
+    pub admin_id: String,
+    pub bot_token: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub vk_access_token: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub vk_hashes: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub main_routing_rule_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_workers: Option<u32>,
+    pub logging_active: Option<bool>,
+    pub main_traffic_counters: TrafficCounters,
+    #[serde(alias = "slots")]
+    pub passwords: BTreeMap<String, PasswordEntry>,
+    pub web_sessions: BTreeMap<String, i64>,
+    pub local_proxy: LocalProxyState,
+    pub groups: BTreeMap<String, ClientGroup>,
+    pub routing_rules: BTreeMap<String, RoutingRule>,
+}
+
+impl Database {
+    fn read_from(database: &redb::Database) -> Result<Self> {
+        let read_txn = database.begin_read().context("begin read transaction")?;
+        let mut db = Self::default();
+
+        let meta = read_txn.open_table(META_TABLE).context("open meta table")?;
+        for item in meta.iter().context("iterate meta")? {
+            let (key, value) = item.context("read meta row")?;
+            match key.value() {
+                FORMAT_VERSION_KEY => {
+                    let value = value.value();
+                    anyhow::ensure!(
+                        value == FORMAT_VERSION,
+                        "unsupported database format version {value}",
+                    );
+                }
+                "main_password" => value.value().clone_into(&mut db.main_password),
+                "main_sub_uuid" => value.value().clone_into(&mut db.main_sub_uuid),
+                "main_vk_hashes" => value.value().clone_into(&mut db.main_vk_hashes),
+                "main_vk_token_enabled" => db.main_vk_token_enabled = value.value() == "1",
+                "dns" => value.value().clone_into(&mut db.dns),
+                "dns_provider" => value.value().clone_into(&mut db.dns_provider),
+                "auto_restart_interval_hours" => value
+                    .value()
+                    .parse()
+                    .ok()
+                    .clone_into(&mut db.auto_restart_interval_hours),
+                "admin_id" => value.value().clone_into(&mut db.admin_id),
+                "bot_token" => value.value().clone_into(&mut db.bot_token),
+                "vk_access_token" => value.value().clone_into(&mut db.vk_access_token),
+                "vk_hashes" => value.value().clone_into(&mut db.vk_hashes),
+                "main_routing_rule_id" => value.value().clone_into(&mut db.main_routing_rule_id),
+                "main_workers" => value
+                    .value()
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(|w| (3..=100).contains(&w).then_some(w))
+                    .clone_into(&mut db.main_workers),
+                "logging_active" => db.logging_active.clone_from(&Some(value.value() == "1")),
+                _ => {}
+            }
+        }
+
+        let counters = read_txn
+            .open_table(COUNTERS_TABLE)
+            .context("open counters table")?;
+        if let Some(main) = counters
+            .get(MAIN_TRAFFIC_KEY)
+            .context("read main traffic counters")?
+        {
+            db.main_traffic_counters.clone_from(&main.value());
+        }
+
+        let passwords = read_txn
+            .open_table(PASSWORDS_TABLE)
+            .context("open passwords table")?;
+        for item in passwords.iter().context("iterate passwords")? {
+            let (password, encoded) = item.context("read password row")?;
+            db.passwords.insert(
+                password.value().to_owned(),
+                decode_json(encoded.value(), "password entry")?,
+            );
+        }
+
+        let groups = read_txn
+            .open_table(CLIENT_GROUPS_TABLE)
+            .context("open client_groups table")?;
+        for item in groups.iter().context("iterate client_groups")? {
+            let (id, encoded) = item.context("read group row")?;
+            let mut group: ClientGroup = decode_json(encoded.value(), "client group")?;
+            if group.id != id.value() {
+                id.value().clone_into(&mut group.id);
+            }
+            db.groups.insert(id.value().to_owned(), group);
+        }
+
+        let rules = read_txn
+            .open_table(ROUTING_RULES_TABLE)
+            .context("open routing_rules table")?;
+        for item in rules.iter().context("iterate routing_rules")? {
+            let (id, encoded) = item.context("read routing rule row")?;
+            let rule: RoutingRule = decode_json(encoded.value(), "routing rule")?;
+            db.routing_rules.insert(id.value().to_owned(), rule);
+        }
+
+        let profiles = read_txn
+            .open_table(LOCAL_PROXY_PROFILES_TABLE)
+            .context("open local_proxy_profiles table")?;
+        let mut rows = Vec::new();
+        for item in profiles.iter().context("iterate local proxy profiles")? {
+            let (id, encoded) = item.context("read local proxy profile row")?;
+            let mut row: LocalProxyProfileRow =
+                decode_json(encoded.value(), "local proxy profile")?;
+            if row.profile.id != id.value() {
+                id.value().clone_into(&mut row.profile.id);
+            }
+            rows.push(row);
+        }
+        rows.sort_by(|left, right| {
+            left.sort_order
+                .cmp(&right.sort_order)
+                .then_with(|| left.profile.id.cmp(&right.profile.id))
+        });
+        db.local_proxy.profiles = rows.into_iter().map(|row| row.profile).collect();
+
+        let state = read_txn
+            .open_table(LOCAL_PROXY_STATE_TABLE)
+            .context("open local_proxy_state table")?;
+        if let Some(active) = state
+            .get(ACTIVE_PROFILE_KEY)
+            .context("read active local proxy profile")?
+        {
+            active
+                .value()
+                .clone_into(&mut db.local_proxy.active_profile_id);
+        }
+        db.local_proxy.normalize();
+        Ok(db)
+    }
+
+    pub fn auto_restart_interval_hours(&self) -> u8 {
+        self.auto_restart_interval_hours
+            .unwrap_or(DEFAULT_AUTO_RESTART_INTERVAL_HOURS)
+    }
+
+    pub const fn set_auto_restart_interval_hours(&mut self, hours: u8) {
+        self.auto_restart_interval_hours = Some(hours);
+    }
+
+    fn repair_stale_password_bindings(&mut self) -> Vec<String> {
+        let mut repairs = Vec::new();
+        if self.main_password.trim().is_empty() {
+            self.main_password = random_password();
+            repairs.push("main_password regenerated".to_owned());
+        }
+        if self.main_sub_uuid.trim().is_empty() {
+            self.main_sub_uuid = random_uuid_v4();
+            repairs.push("main_sub_uuid regenerated".to_owned());
+        }
+        let mut old_keys: Vec<String> = self.passwords.keys().cloned().collect();
+        old_keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        for key in old_keys {
+            let tag = secret_tag(&key);
+            let needs_new_key = key.trim().is_empty();
+            let mut entry = self.passwords.remove(&key).unwrap();
+            let new_key = if needs_new_key {
+                let mut candidate = random_password();
+                while secret_eq(&candidate, &self.main_password)
+                    || self.passwords.contains_key(&candidate)
+                {
+                    candidate = random_password();
+                }
+                repairs.push(format!("password tag={tag} rekeyed"));
+                candidate
+            } else {
+                key.clone()
+            };
+            if entry.ip.is_empty()
+                && let Some(next_ip) = get_next_ip(self)
+            {
+                entry.ip = next_ip;
+                repairs.push(format!("password tag={tag} ip assigned"));
+            }
+            if entry.sub_uuid.trim().is_empty() {
+                entry.sub_uuid = random_uuid_v4();
+                repairs.push(format!("password tag={tag} sub_uuid regenerated"));
+            }
+            self.passwords.insert(new_key, entry);
+        }
+        repairs
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientGroup {
@@ -237,211 +522,6 @@ impl<'de> serde::Deserialize<'de> for LocalProxyState {
                 })
             },
         )
-    }
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Database {
-    pub main_password: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub main_sub_uuid: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub main_vk_hashes: String,
-    pub main_vk_token_enabled: bool,
-    pub dns: String,
-    pub dns_provider: String,
-    pub auto_restart_interval_hours: Option<u8>,
-    pub admin_id: String,
-    pub bot_token: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub vk_access_token: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub vk_hashes: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub main_routing_rule_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub main_workers: Option<u32>,
-    pub logging_active: Option<bool>,
-    pub main_traffic_counters: TrafficCounters,
-    #[serde(alias = "slots")]
-    pub passwords: BTreeMap<String, PasswordEntry>,
-    pub web_sessions: BTreeMap<String, i64>,
-    pub local_proxy: LocalProxyState,
-    pub groups: BTreeMap<String, ClientGroup>,
-    pub routing_rules: BTreeMap<String, RoutingRule>,
-}
-
-impl Database {
-    fn read_from(database: &redb::Database) -> Result<Self> {
-        let read_txn = database.begin_read().context("begin read transaction")?;
-        let mut db = Self::default();
-
-        let meta = read_txn.open_table(META_TABLE).context("open meta table")?;
-        for item in meta.iter().context("iterate meta")? {
-            let (key, value) = item.context("read meta row")?;
-            match key.value() {
-                FORMAT_VERSION_KEY => {
-                    let value = value.value();
-                    anyhow::ensure!(
-                        value == FORMAT_VERSION,
-                        "unsupported database format version {value}",
-                    );
-                }
-                "main_password" => value.value().clone_into(&mut db.main_password),
-                "main_sub_uuid" => value.value().clone_into(&mut db.main_sub_uuid),
-                "main_vk_hashes" => value.value().clone_into(&mut db.main_vk_hashes),
-                "main_vk_token_enabled" => db.main_vk_token_enabled = value.value() == "1",
-                "dns" => value.value().clone_into(&mut db.dns),
-                "dns_provider" => value.value().clone_into(&mut db.dns_provider),
-                "auto_restart_interval_hours" => value
-                    .value()
-                    .parse()
-                    .ok()
-                    .clone_into(&mut db.auto_restart_interval_hours),
-                "admin_id" => value.value().clone_into(&mut db.admin_id),
-                "bot_token" => value.value().clone_into(&mut db.bot_token),
-                "vk_access_token" => value.value().clone_into(&mut db.vk_access_token),
-                "vk_hashes" => value.value().clone_into(&mut db.vk_hashes),
-                "main_routing_rule_id" => value.value().clone_into(&mut db.main_routing_rule_id),
-                "main_workers" => value
-                    .value()
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(|w| (3..=100).contains(&w).then_some(w))
-                    .clone_into(&mut db.main_workers),
-                "logging_active" => db.logging_active.clone_from(&Some(value.value() == "1")),
-                _ => {}
-            }
-        }
-
-        let counters = read_txn
-            .open_table(COUNTERS_TABLE)
-            .context("open counters table")?;
-        if let Some(main) = counters
-            .get(MAIN_TRAFFIC_KEY)
-            .context("read main traffic counters")?
-        {
-            db.main_traffic_counters.clone_from(&main.value());
-        }
-
-        let passwords = read_txn
-            .open_table(PASSWORDS_TABLE)
-            .context("open passwords table")?;
-        for item in passwords.iter().context("iterate passwords")? {
-            let (password, encoded) = item.context("read password row")?;
-            db.passwords.insert(
-                password.value().to_owned(),
-                decode_json(encoded.value(), "password entry")?,
-            );
-        }
-
-        let groups = read_txn
-            .open_table(CLIENT_GROUPS_TABLE)
-            .context("open client_groups table")?;
-        for item in groups.iter().context("iterate client_groups")? {
-            let (id, encoded) = item.context("read group row")?;
-            let mut group: ClientGroup = decode_json(encoded.value(), "client group")?;
-            if group.id != id.value() {
-                id.value().clone_into(&mut group.id);
-            }
-            db.groups.insert(id.value().to_owned(), group);
-        }
-
-        let rules = read_txn
-            .open_table(ROUTING_RULES_TABLE)
-            .context("open routing_rules table")?;
-        for item in rules.iter().context("iterate routing_rules")? {
-            let (id, encoded) = item.context("read routing rule row")?;
-            let rule: RoutingRule = decode_json(encoded.value(), "routing rule")?;
-            db.routing_rules.insert(id.value().to_owned(), rule);
-        }
-
-        let profiles = read_txn
-            .open_table(LOCAL_PROXY_PROFILES_TABLE)
-            .context("open local_proxy_profiles table")?;
-        let mut rows = Vec::new();
-        for item in profiles.iter().context("iterate local proxy profiles")? {
-            let (id, encoded) = item.context("read local proxy profile row")?;
-            let mut row: LocalProxyProfileRow =
-                decode_json(encoded.value(), "local proxy profile")?;
-            if row.profile.id != id.value() {
-                id.value().clone_into(&mut row.profile.id);
-            }
-            rows.push(row);
-        }
-        rows.sort_by(|left, right| {
-            left.sort_order
-                .cmp(&right.sort_order)
-                .then_with(|| left.profile.id.cmp(&right.profile.id))
-        });
-        db.local_proxy.profiles = rows.into_iter().map(|row| row.profile).collect();
-
-        let state = read_txn
-            .open_table(LOCAL_PROXY_STATE_TABLE)
-            .context("open local_proxy_state table")?;
-        if let Some(active) = state
-            .get(ACTIVE_PROFILE_KEY)
-            .context("read active local proxy profile")?
-        {
-            active
-                .value()
-                .clone_into(&mut db.local_proxy.active_profile_id);
-        }
-        db.local_proxy.normalize();
-        Ok(db)
-    }
-
-    pub fn auto_restart_interval_hours(&self) -> u8 {
-        self.auto_restart_interval_hours
-            .unwrap_or(DEFAULT_AUTO_RESTART_INTERVAL_HOURS)
-    }
-
-    pub const fn set_auto_restart_interval_hours(&mut self, hours: u8) {
-        self.auto_restart_interval_hours = Some(hours);
-    }
-
-    fn repair_stale_password_bindings(&mut self) -> Vec<String> {
-        let mut repairs = Vec::new();
-        if self.main_password.trim().is_empty() {
-            self.main_password = random_password();
-            repairs.push("main_password regenerated".to_owned());
-        }
-        if self.main_sub_uuid.trim().is_empty() {
-            self.main_sub_uuid = random_uuid_v4();
-            repairs.push("main_sub_uuid regenerated".to_owned());
-        }
-        let mut old_keys: Vec<String> = self.passwords.keys().cloned().collect();
-        old_keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        for key in old_keys {
-            let tag = secret_tag(&key);
-            let needs_new_key = key.trim().is_empty();
-            let mut entry = self.passwords.remove(&key).unwrap();
-            let new_key = if needs_new_key {
-                let mut candidate = random_password();
-                while secret_eq(&candidate, &self.main_password)
-                    || self.passwords.contains_key(&candidate)
-                {
-                    candidate = random_password();
-                }
-                repairs.push(format!("password tag={tag} rekeyed"));
-                candidate
-            } else {
-                key.clone()
-            };
-            if entry.ip.is_empty()
-                && let Some(next_ip) = get_next_ip(self)
-            {
-                entry.ip = next_ip;
-                repairs.push(format!("password tag={tag} ip assigned"));
-            }
-            if entry.sub_uuid.trim().is_empty() {
-                entry.sub_uuid = random_uuid_v4();
-                repairs.push(format!("password tag={tag} sub_uuid regenerated"));
-            }
-            self.passwords.insert(new_key, entry);
-        }
-        repairs
     }
 }
 
@@ -929,86 +1009,6 @@ pub fn resolve_session_ip(db: &Database, session_password: &str) -> Option<Strin
             Some(entry.ip.clone())
         }
     })
-}
-
-const DATABASE_FILE: &str = "csqtt.redb";
-const FORMAT_VERSION: &str = "1";
-const COMPACT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
-
-const MAIN_TRAFFIC_KEY: &str = "main";
-const ACTIVE_PROFILE_KEY: &str = "active_profile_id";
-const FORMAT_VERSION_KEY: &str = "format_version";
-
-const META_TABLE: redb::TableDefinition<'_, &str, &str> = redb::TableDefinition::new("meta");
-const COUNTERS_TABLE: redb::TableDefinition<'_, &str, TrafficCounters> =
-    redb::TableDefinition::new("counters");
-const PASSWORDS_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
-    redb::TableDefinition::new("passwords");
-const CLIENT_GROUPS_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
-    redb::TableDefinition::new("client_groups");
-const ROUTING_RULES_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
-    redb::TableDefinition::new("routing_rules");
-const LOCAL_PROXY_PROFILES_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
-    redb::TableDefinition::new("local_proxy_profiles");
-const LOCAL_PROXY_STATE_TABLE: redb::TableDefinition<'_, &str, &str> =
-    redb::TableDefinition::new("local_proxy_state");
-
-pub fn open_database(config_dir: &Path) -> Result<redb::Database> {
-    // fs::create_dir_all(config_dir)?;
-    // fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700))?;
-
-    let path = config_dir.join(DATABASE_FILE);
-    let mut db =
-        redb::Database::create(&path).with_context(|| format!("open {}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod {}", path.display()))?;
-
-    let allocated = fs::metadata(&path)
-        .with_context(|| format!("stat {}", path.display()))?
-        .blocks()
-        .saturating_mul(512);
-    if allocated > COMPACT_THRESHOLD_BYTES {
-        let compacted = db
-            .compact(redb::CompactionMode::Balanced)
-            .context("compact database")?;
-        if compacted {
-            eprintln!("[DB] compacted {}", path.display());
-        }
-    }
-
-    let write_txn = db.begin_write().context("initialize database tables")?;
-    write_txn
-        .open_table(META_TABLE)
-        .context("create meta table")?;
-    write_txn
-        .open_table(COUNTERS_TABLE)
-        .context("create counters table")?;
-    write_txn
-        .open_table(PASSWORDS_TABLE)
-        .context("create passwords table")?;
-    write_txn
-        .open_table(CLIENT_GROUPS_TABLE)
-        .context("create client_groups table")?;
-    write_txn
-        .open_table(ROUTING_RULES_TABLE)
-        .context("create routing_rules table")?;
-    write_txn
-        .open_table(LOCAL_PROXY_PROFILES_TABLE)
-        .context("create local_proxy_profiles table")?;
-    write_txn
-        .open_table(LOCAL_PROXY_STATE_TABLE)
-        .context("create local_proxy_state table")?;
-    write_txn
-        .commit()
-        .context("commit database initialization")?;
-
-    Ok(db)
-}
-
-pub fn load_database(database: &redb::Database) -> Result<Database> {
-    let mut db = Database::read_from(database)?;
-    repair_loaded_database(database, &mut db)?;
-    Ok(db)
 }
 
 #[derive(Serialize, Deserialize)]
