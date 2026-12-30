@@ -1,3 +1,5 @@
+mod store;
+
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use hkdf::Hkdf;
@@ -7,90 +9,69 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
-    fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::Path,
+    fmt::Debug,
     sync::{Arc, Condvar, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 
+pub use store::open_database;
+
+use store::{
+    ACTIVE_PROFILE_KEY, CLIENT_GROUPS_TABLE, COUNTERS_TABLE, DATABASE_FILE, FORMAT_VERSION,
+    FORMAT_VERSION_KEY, LOCAL_PROXY_PROFILES_TABLE, LOCAL_PROXY_STATE_TABLE, MAIN_TRAFFIC_KEY,
+    META_TABLE, PASSWORDS_TABLE, ROUTING_RULES_TABLE, Row,
+};
+
 const PASSWORD_LEN: usize = 16;
 const PASS_CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 pub const DEFAULT_AUTO_RESTART_INTERVAL_HOURS: u8 = 0;
 
-const DATABASE_FILE: &str = "csqtt.redb";
-const FORMAT_VERSION: &str = "1";
-const COMPACT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficCounters {
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+}
 
-const MAIN_TRAFFIC_KEY: &str = "main";
-const ACTIVE_PROFILE_KEY: &str = "active_profile_id";
-const FORMAT_VERSION_KEY: &str = "format_version";
+impl redb::Value for TrafficCounters {
+    type SelfType<'a>
+        = Self
+    where
+        Self: 'a;
 
-const META_TABLE: redb::TableDefinition<'_, &str, &str> = redb::TableDefinition::new("meta");
-const COUNTERS_TABLE: redb::TableDefinition<'_, &str, TrafficCounters> =
-    redb::TableDefinition::new("counters");
-const PASSWORDS_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
-    redb::TableDefinition::new("passwords");
-const CLIENT_GROUPS_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
-    redb::TableDefinition::new("client_groups");
-const ROUTING_RULES_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
-    redb::TableDefinition::new("routing_rules");
-const LOCAL_PROXY_PROFILES_TABLE: redb::TableDefinition<'_, &str, &[u8]> =
-    redb::TableDefinition::new("local_proxy_profiles");
-const LOCAL_PROXY_STATE_TABLE: redb::TableDefinition<'_, &str, &str> =
-    redb::TableDefinition::new("local_proxy_state");
+    type AsBytes<'a>
+        = [u8; 16]
+    where
+        Self: 'a;
 
-pub fn open_database(config_dir: &Path) -> Result<redb::Database> {
-    // fs::create_dir_all(config_dir)?;
-    // fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700))?;
+    fn fixed_width() -> Option<usize> {
+        Some(16)
+    }
 
-    let path = config_dir.join(DATABASE_FILE);
-    let mut db =
-        redb::Database::create(&path).with_context(|| format!("open {}", path.display()))?;
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod {}", path.display()))?;
-
-    let allocated = fs::metadata(&path)
-        .with_context(|| format!("stat {}", path.display()))?
-        .blocks()
-        .saturating_mul(512);
-    if allocated > COMPACT_THRESHOLD_BYTES {
-        let compacted = db
-            .compact(redb::CompactionMode::Balanced)
-            .context("compact database")?;
-        if compacted {
-            eprintln!("[DB] compacted {}", path.display());
+    fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
+    where
+        Self: 'a,
+    {
+        let (up, down) = data.split_at(8);
+        Self {
+            up_bytes: u64::from_le_bytes(up.try_into().unwrap()),
+            down_bytes: u64::from_le_bytes(down.try_into().unwrap()),
         }
     }
 
-    let write_txn = db.begin_write().context("initialize database tables")?;
-    write_txn
-        .open_table(META_TABLE)
-        .context("create meta table")?;
-    write_txn
-        .open_table(COUNTERS_TABLE)
-        .context("create counters table")?;
-    write_txn
-        .open_table(PASSWORDS_TABLE)
-        .context("create passwords table")?;
-    write_txn
-        .open_table(CLIENT_GROUPS_TABLE)
-        .context("create client_groups table")?;
-    write_txn
-        .open_table(ROUTING_RULES_TABLE)
-        .context("create routing_rules table")?;
-    write_txn
-        .open_table(LOCAL_PROXY_PROFILES_TABLE)
-        .context("create local_proxy_profiles table")?;
-    write_txn
-        .open_table(LOCAL_PROXY_STATE_TABLE)
-        .context("create local_proxy_state table")?;
-    write_txn
-        .commit()
-        .context("commit database initialization")?;
+    fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
+    where
+        Self: 'b,
+    {
+        let mut buf = [0; 16];
+        buf[0..8].copy_from_slice(&value.up_bytes.to_le_bytes());
+        buf[8..16].copy_from_slice(&value.down_bytes.to_le_bytes());
+        buf
+    }
 
-    Ok(db)
+    fn type_name() -> redb::TypeName {
+        redb::TypeName::new("csqtt::TrafficCounters")
+    }
 }
 
 pub fn load_database(database: &redb::Database) -> Result<Database> {
@@ -189,10 +170,8 @@ impl Database {
             .context("open passwords table")?;
         for item in passwords.iter().context("iterate passwords")? {
             let (password, encoded) = item.context("read password row")?;
-            db.passwords.insert(
-                password.value().to_owned(),
-                decode_json(encoded.value(), "password entry")?,
-            );
+            db.passwords
+                .insert(password.value().to_owned(), encoded.value().into_result()?);
         }
 
         let groups = read_txn
@@ -200,7 +179,7 @@ impl Database {
             .context("open client_groups table")?;
         for item in groups.iter().context("iterate client_groups")? {
             let (id, encoded) = item.context("read group row")?;
-            let mut group: ClientGroup = decode_json(encoded.value(), "client group")?;
+            let mut group: ClientGroup = encoded.value().into_result()?;
             if group.id != id.value() {
                 id.value().clone_into(&mut group.id);
             }
@@ -212,29 +191,23 @@ impl Database {
             .context("open routing_rules table")?;
         for item in rules.iter().context("iterate routing_rules")? {
             let (id, encoded) = item.context("read routing rule row")?;
-            let rule: RoutingRule = decode_json(encoded.value(), "routing rule")?;
+            let rule: RoutingRule = encoded.value().into_result()?;
             db.routing_rules.insert(id.value().to_owned(), rule);
         }
 
         let profiles = read_txn
             .open_table(LOCAL_PROXY_PROFILES_TABLE)
             .context("open local_proxy_profiles table")?;
-        let mut rows = Vec::new();
         for item in profiles.iter().context("iterate local proxy profiles")? {
             let (id, encoded) = item.context("read local proxy profile row")?;
-            let mut row: LocalProxyProfileRow =
-                decode_json(encoded.value(), "local proxy profile")?;
-            if row.profile.id != id.value() {
-                id.value().clone_into(&mut row.profile.id);
-            }
-            rows.push(row);
+            let row: LocalProxyProfile = encoded.value().into_result()?;
+            db.local_proxy.profiles.push(row);
         }
-        rows.sort_by(|left, right| {
-            left.sort_order
-                .cmp(&right.sort_order)
-                .then_with(|| left.profile.id.cmp(&right.profile.id))
-        });
-        db.local_proxy.profiles = rows.into_iter().map(|row| row.profile).collect();
+        // rows.sort_by(|left, right| {
+        //     left.sort_order
+        //         .cmp(&right.sort_order)
+        //         .then_with(|| left.profile.id.cmp(&right.profile.id))
+        // });
 
         let state = read_txn
             .open_table(LOCAL_PROXY_STATE_TABLE)
@@ -522,53 +495,6 @@ impl<'de> serde::Deserialize<'de> for LocalProxyState {
                 })
             },
         )
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrafficCounters {
-    pub up_bytes: u64,
-    pub down_bytes: u64,
-}
-
-impl redb::Value for TrafficCounters {
-    type SelfType<'a>
-        = Self
-    where
-        Self: 'a;
-
-    type AsBytes<'a>
-        = [u8; 16]
-    where
-        Self: 'a;
-
-    fn fixed_width() -> Option<usize> {
-        Some(16)
-    }
-
-    fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
-    where
-        Self: 'a,
-    {
-        let (up, down) = data.split_at(8);
-        Self {
-            up_bytes: u64::from_le_bytes(up.try_into().unwrap()),
-            down_bytes: u64::from_le_bytes(down.try_into().unwrap()),
-        }
-    }
-
-    fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
-    where
-        Self: 'b,
-    {
-        let mut buf = [0; 16];
-        buf[0..8].copy_from_slice(&value.up_bytes.to_le_bytes());
-        buf[8..16].copy_from_slice(&value.down_bytes.to_le_bytes());
-        buf
-    }
-
-    fn type_name() -> redb::TypeName {
-        redb::TypeName::new("csqtt::TrafficCounters")
     }
 }
 
@@ -1011,20 +937,6 @@ pub fn resolve_session_ip(db: &Database, session_password: &str) -> Option<Strin
     })
 }
 
-#[derive(Serialize, Deserialize)]
-struct LocalProxyProfileRow {
-    sort_order: usize,
-    profile: LocalProxyProfile,
-}
-
-fn encode_json<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
-    serde_json::to_vec(value).with_context(|| format!("serialize {what}"))
-}
-
-fn decode_json<'a, T: Deserialize<'a>>(encoded: &'a [u8], what: &str) -> Result<T> {
-    serde_json::from_slice(encoded).with_context(|| format!("deserialize {what}"))
-}
-
 fn remove_stale_keys<V: redb::Value + 'static>(
     table: &mut redb::Table<'_, &str, V>,
     keep: impl Fn(&str) -> bool,
@@ -1125,9 +1037,8 @@ fn write_database_snapshot(database: &redb::Database, db: &Database) -> Result<(
         })
         .context("remove stale passwords")?;
         for (password, entry) in &db.passwords {
-            let encoded = encode_json(entry, "password entry")?;
             passwords
-                .insert(password.as_str(), encoded.as_slice())
+                .insert(password.as_str(), Row::from(entry))
                 .with_context(|| format!("write password {}", secret_tag(password)))?;
         }
     }
@@ -1138,9 +1049,8 @@ fn write_database_snapshot(database: &redb::Database, db: &Database) -> Result<(
         remove_stale_keys(&mut groups, |id| db.groups.contains_key(id))
             .context("remove stale client groups")?;
         for group in db.groups.values() {
-            let encoded = encode_json(group, "client group")?;
             groups
-                .insert(group.id.as_str(), encoded.as_slice())
+                .insert(group.id.as_str(), Row::from(group))
                 .with_context(|| format!("write group {}", group.id))?;
         }
     }
@@ -1151,10 +1061,9 @@ fn write_database_snapshot(database: &redb::Database, db: &Database) -> Result<(
         remove_stale_keys(&mut rules, |id| db.routing_rules.contains_key(id))
             .context("remove stale routing rules")?;
         for (id, rule) in &db.routing_rules {
-            let encoded = encode_json(rule, "routing rule")?;
             rules
-                .insert(id.as_str(), encoded.as_slice())
-                .with_context(|| format!("write routing rule {}", id))?;
+                .insert(id.as_str(), Row::from(rule))
+                .with_context(|| format!("write routing rule {id}"))?;
         }
     }
     {
@@ -1168,16 +1077,9 @@ fn write_database_snapshot(database: &redb::Database, db: &Database) -> Result<(
                 .any(|profile| profile.id == id)
         })
         .context("remove stale local proxy profiles")?;
-        for (sort_order, profile) in db.local_proxy.profiles.iter().enumerate() {
-            let encoded = encode_json(
-                &LocalProxyProfileRow {
-                    sort_order,
-                    profile: profile.clone(),
-                },
-                "local proxy profile",
-            )?;
+        for profile in &db.local_proxy.profiles {
             profiles
-                .insert(profile.id.as_str(), encoded.as_slice())
+                .insert(profile.id.as_str(), Row::from(profile))
                 .with_context(|| format!("write local proxy profile {}", profile.id))?;
         }
     }
@@ -1266,16 +1168,17 @@ fn write_traffic(database: &redb::Database, traffic: &TrafficSnapshot) -> Result
             else {
                 continue;
             };
-            let mut entry: PasswordEntry = decode_json(encoded.value(), "password entry")
+            let mut entry: PasswordEntry = encoded
+                .value()
+                .into_result()
                 .with_context(|| format!("decode password {}", secret_tag(password)))?;
             drop(encoded);
             if entry.traffic_counters == *counters {
                 continue;
             }
             entry.traffic_counters = *counters;
-            let updated = encode_json(&entry, "password entry")?;
             passwords
-                .insert(password.as_str(), updated.as_slice())
+                .insert(password.as_str(), Row::from(&entry))
                 .with_context(|| format!("write traffic for password {}", secret_tag(password)))?;
         }
     }
