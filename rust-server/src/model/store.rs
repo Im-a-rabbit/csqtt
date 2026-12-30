@@ -1,9 +1,10 @@
-use crate::model::{LocalProxyProfile, RoutingRule};
+use crate::model::{LocalProxyProfile, RoutingRule, Settings};
 
 use super::{ClientGroup, PasswordEntry};
 
 use super::TrafficCounters;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use redb::ReadableTable;
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     borrow::Cow,
@@ -14,17 +15,18 @@ use std::{
 };
 
 pub const DATABASE_FILE: &str = "csqtt.redb";
-pub const FORMAT_VERSION: &str = "1";
+pub const FORMAT_VERSION: u32 = 1;
 pub const COMPACT_THRESHOLD_BYTES: u64 = 8 * 1024 * 1024;
 
 pub const MAIN_TRAFFIC_KEY: &str = "main";
-pub const ACTIVE_PROFILE_KEY: &str = "active_profile_id";
-pub const FORMAT_VERSION_KEY: &str = "format_version";
+pub const SETTINGS_KEY: &str = "main";
+pub const FORMAT_VERSION_KEY: &str = "version";
 
 type RowTable<'a, T> = redb::TableDefinition<'a, &'static str, Row<'static, T>>;
-// type RowTableNK<'a, T> = redb::TableDefinition<'a, u32, Row<'static, T>>;
+type RowTableNumKey<'a, T> = redb::TableDefinition<'a, u64, Row<'static, T>>;
 
-pub const META_TABLE: redb::TableDefinition<'_, &str, &str> = redb::TableDefinition::new("meta");
+pub const FORMAT_TABLE: redb::TableDefinition<'_, &str, u32> = redb::TableDefinition::new("format");
+pub const SETTINGS_TABLE: RowTable<'_, Settings> = redb::TableDefinition::new("settings");
 pub const COUNTERS_TABLE: redb::TableDefinition<'_, &str, TrafficCounters> =
     redb::TableDefinition::new("counters");
 pub const PASSWORDS_TABLE: RowTable<'_, PasswordEntry> = redb::TableDefinition::new("passwords");
@@ -32,15 +34,10 @@ pub const CLIENT_GROUPS_TABLE: RowTable<'_, ClientGroup> =
     redb::TableDefinition::new("client_groups");
 pub const ROUTING_RULES_TABLE: RowTable<'_, RoutingRule> =
     redb::TableDefinition::new("routing_rules");
-pub const LOCAL_PROXY_PROFILES_TABLE: RowTable<'_, LocalProxyProfile> =
+pub const LOCAL_PROXY_PROFILES_TABLE: RowTableNumKey<'_, LocalProxyProfile> =
     redb::TableDefinition::new("local_proxy_profiles");
-pub const LOCAL_PROXY_STATE_TABLE: redb::TableDefinition<'_, &str, &str> =
-    redb::TableDefinition::new("local_proxy_state");
 
 pub fn open_database(config_dir: &Path) -> Result<redb::Database> {
-    // fs::create_dir_all(config_dir)?;
-    // fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700))?;
-
     let path = config_dir.join(DATABASE_FILE);
     let mut db =
         redb::Database::create(&path).with_context(|| format!("open {}", path.display()))?;
@@ -61,30 +58,45 @@ pub fn open_database(config_dir: &Path) -> Result<redb::Database> {
     }
 
     let write_txn = db.begin_write().context("initialize database tables")?;
-    write_txn
-        .open_table(META_TABLE)
-        .context("create meta table")?;
-    write_txn
-        .open_table(COUNTERS_TABLE)
-        .context("create counters table")?;
-    write_txn
-        .open_table(PASSWORDS_TABLE)
-        .context("create passwords table")?;
-    write_txn
-        .open_table(CLIENT_GROUPS_TABLE)
-        .context("create client_groups table")?;
-    write_txn
-        .open_table(ROUTING_RULES_TABLE)
-        .context("create routing_rules table")?;
-    write_txn
-        .open_table(LOCAL_PROXY_PROFILES_TABLE)
-        .context("create local_proxy_profiles table")?;
-    write_txn
-        .open_table(LOCAL_PROXY_STATE_TABLE)
-        .context("create local_proxy_state table")?;
-    write_txn
-        .commit()
-        .context("commit database initialization")?;
+
+    let mut format = write_txn
+        .open_table(FORMAT_TABLE)
+        .context("open format table")?;
+    let version = format
+        .get(FORMAT_VERSION_KEY)
+        .context("read format version")?
+        .map(|v| v.value());
+    match version {
+        None => {
+            format
+                .insert(FORMAT_VERSION_KEY, FORMAT_VERSION)
+                .context("write format version")?;
+            write_txn
+                .open_table(SETTINGS_TABLE)
+                .context("create settings table")?;
+            write_txn
+                .open_table(COUNTERS_TABLE)
+                .context("create counters table")?;
+            write_txn
+                .open_table(PASSWORDS_TABLE)
+                .context("create passwords table")?;
+            write_txn
+                .open_table(CLIENT_GROUPS_TABLE)
+                .context("create client_groups table")?;
+            write_txn
+                .open_table(ROUTING_RULES_TABLE)
+                .context("create routing_rules table")?;
+            write_txn
+                .open_table(LOCAL_PROXY_PROFILES_TABLE)
+                .context("create local_proxy_profiles table")?;
+            drop(format);
+            write_txn
+                .commit()
+                .context("commit database initialization")?;
+        }
+        Some(FORMAT_VERSION) => {}
+        Some(other) => bail!("unsupported database format version {other}"),
+    }
 
     Ok(db)
 }
@@ -112,6 +124,11 @@ impl RowInner for RoutingRule {
 impl RowInner for LocalProxyProfile {
     const TYPE_NAME: &str = "csqtt::LocalProxyProfile";
     const WHAT: &str = "local proxy profile";
+}
+
+impl RowInner for Settings {
+    const TYPE_NAME: &str = "csqtt::Settings";
+    const WHAT: &str = "settings";
 }
 
 #[derive(Debug)]

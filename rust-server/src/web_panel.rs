@@ -471,18 +471,18 @@ fn make_client_link(
 
 #[inline]
 fn make_main_link(host: &str, port: u16, db: &model::Database) -> String {
-    let vk_hashes = if db.main_vk_hashes.is_empty() {
-        &db.vk_hashes
+    let vk_hashes = if db.settings.main_vk_hashes.is_empty() {
+        &db.settings.vk_hashes
     } else {
-        &db.main_vk_hashes
+        &db.settings.main_vk_hashes
     };
     make_client_link(
         host,
         port,
-        &db.main_password,
+        &db.settings.main_password,
         vk_hashes,
-        db.main_vk_token_enabled,
-        &db.vk_access_token,
+        db.settings.main_vk_token_enabled,
+        &db.settings.vk_access_token,
     )
 }
 
@@ -557,7 +557,7 @@ fn authorized(app: &App, headers: &HeaderMap) -> bool {
             return true;
         }
         if let Ok(db) = app.db.try_read()
-            && secret_eq(key, &db.main_password)
+            && secret_eq(key, &db.settings.main_password)
         {
             return true;
         }
@@ -584,7 +584,7 @@ fn authorized(app: &App, headers: &HeaderMap) -> bool {
                 return true;
             }
             if let Ok(db) = app.db.try_read()
-                && secret_eq(token, &db.main_password)
+                && secret_eq(token, &db.settings.main_password)
             {
                 return true;
             }
@@ -1203,8 +1203,8 @@ async fn stats(State(state): State<WebState>, _headers: HeaderMap) -> impl IntoR
         "transport": "RTP/SRTP",
         "tunnel": "userspace-tun",
         "allocator": crate::allocator_name(),
-        "local_proxy_enabled": !db.local_proxy.active_profile_id.is_empty(),
-        "local_proxy_port": db.local_proxy.active_profile().map_or(0, |p| p.port),
+        "local_proxy_enabled": !db.settings.active_profile_id.is_empty(),
+        "local_proxy_port": db.active_profile().map_or(0, |p| p.port),
         "local_proxy_active": local_proxy_active,
         "local_proxy_port_listening": state.app.proxy_port_listening.load(Ordering::Acquire),
         "local_proxy_health_error": crate::read_unpoison(&state.app.proxy_health_error).clone(),
@@ -1263,34 +1263,35 @@ async fn memory_trim(State(state): State<WebState>) -> Response {
 
 async fn settings_get(State(state): State<WebState>) -> impl IntoResponse {
     let db = state.app.db.read().await;
-    let dns = db.dns.clone();
+    let dns = db.settings.dns.clone();
     let mut parts = dns.splitn(2, ',');
     let primary = parts.next().unwrap_or("77.88.8.8").trim().to_owned();
     let secondary = parts.next().unwrap_or("77.88.8.1").trim().to_owned();
-    let provider = if db.dns_provider == "custom" || dns_provider_by_id(&db.dns_provider).is_some()
+    let provider = if db.settings.dns_provider == "custom"
+        || dns_provider_by_id(&db.settings.dns_provider).is_some()
     {
-        db.dns_provider.as_str()
+        db.settings.dns_provider.as_str()
     } else {
         dns_provider_id(&dns).unwrap_or("custom")
     };
-    let vk_hashes = if db.vk_hashes.is_empty() {
+    let vk_hashes = if db.settings.vk_hashes.is_empty() {
         db.passwords
             .values()
             .find(|p| !p.vk_hashes.is_empty())
             .map_or_default(|p| p.vk_hashes.clone())
     } else {
-        db.vk_hashes.clone()
+        db.settings.vk_hashes.clone()
     };
     Json(serde_json::json!({
-        "main_password": db.main_password,
+        "main_password": db.settings.main_password,
         "dns_provider": provider,
         "dns_primary": primary,
         "dns_secondary": secondary,
         "auto_restart_interval_hours": db.auto_restart_interval_hours(),
-        "vk_token": db.vk_access_token,
+        "vk_token": db.settings.vk_access_token,
         "vk_hashes": vk_hashes,
         "peer_port": state.app.listen.port(),
-        "restart_required": db.main_password != state.app.startup_main_password
+        "restart_required": db.settings.main_password != state.app.startup_main_password
     }))
 }
 
@@ -1365,26 +1366,26 @@ async fn settings_post(
                 )
                     .into_response();
             }
-            (db.main_password != password)
-                .then(|| std::mem::replace(&mut db.main_password, password))
+            (db.settings.main_password != password)
+                .then(|| std::mem::replace(&mut db.settings.main_password, password))
         } else {
             None
         };
         let applied_dns = dns
             .as_ref()
-            .and_then(|(dns, _)| (db.dns != *dns).then(|| dns.clone()));
+            .and_then(|(dns, _)| (db.settings.dns != *dns).then(|| dns.clone()));
         if let Some((dns, provider)) = dns.as_ref() {
-            db.dns.clone_from(dns);
-            db.dns_provider.clone_from(provider);
+            db.settings.dns.clone_from(dns);
+            db.settings.dns_provider.clone_from(provider);
         }
         if let Some(hours) = requested_auto_restart_interval {
             db.set_auto_restart_interval_hours(hours);
         }
         if let Some(token) = requested_vk_access_token {
-            db.vk_access_token = token;
+            db.settings.vk_access_token = token;
         }
         if let Some(hashes) = requested_vk_hashes {
-            db.vk_hashes = hashes;
+            db.settings.vk_hashes = hashes;
         }
         (
             state.app.db_persistence.submit(db.clone()),
@@ -1434,7 +1435,7 @@ async fn settings_post(
     }
     let restart_required = {
         let db = state.app.db.read().await;
-        db.main_password != state.app.startup_main_password
+        db.settings.main_password != state.app.startup_main_password
     };
     Json(serde_json::json!({ "restart_required": restart_required })).into_response()
 }
@@ -1588,19 +1589,19 @@ async fn clients_get(
                     client_peer_port,
                     password,
                     entry,
-                    &db.vk_access_token,
+                    &db.settings.vk_access_token,
                 ),
                 sub_uuid: entry.sub_uuid.clone(),
                 workers: entry.workers,
             }
         })
         .collect();
-    if !db.main_password.is_empty() {
+    if !db.settings.main_password.is_empty() {
         let mut session_up = 0;
         let mut session_down = 0;
         for s in &state.app.sessions {
             let sess = s.value();
-            if secret_eq(&sess.password, &db.main_password) {
+            if secret_eq(&sess.password, &db.settings.main_password) {
                 session_up += sess.up_bytes.load(Ordering::Relaxed);
                 session_down += sess.down_bytes.load(Ordering::Relaxed);
             }
@@ -1608,7 +1609,7 @@ async fn clients_get(
 
         let main_peer_port = state.app.listen.port();
         list.push(ClientInfo {
-            password: db.main_password.clone(),
+            password: db.settings.main_password.clone(),
             up: db.main_traffic_counters.up_bytes.saturating_add(session_up),
             down: db
                 .main_traffic_counters
@@ -1616,24 +1617,24 @@ async fn clients_get(
                 .saturating_add(session_down),
             expires: 0,
             active: true,
-            active_sessions: count_active_sessions(&state.app.sessions, &db.main_password),
+            active_sessions: count_active_sessions(&state.app.sessions, &db.settings.main_password),
             vk_hash: String::new(),
             ports: String::new(),
             ip: "10.66.67.2".to_string(),
             name: "Владелец".to_string(),
-            vk_hashes: if db.main_vk_hashes.is_empty() {
-                db.vk_hashes.clone()
+            vk_hashes: if db.settings.main_vk_hashes.is_empty() {
+                db.settings.vk_hashes.clone()
             } else {
-                db.main_vk_hashes.clone()
+                db.settings.main_vk_hashes.clone()
             },
-            vk_token: db.main_vk_token_enabled,
+            vk_token: db.settings.main_vk_token_enabled,
             peer_port: main_peer_port,
             local_port: 0,
             group_id: String::new(),
-            routing_rule_id: db.main_routing_rule_id.clone(),
+            routing_rule_id: db.settings.main_routing_rule_id.clone(),
             link: make_main_link(&host, main_peer_port, &db),
-            sub_uuid: db.main_sub_uuid.clone(),
-            workers: db.main_workers,
+            sub_uuid: db.settings.main_sub_uuid.clone(),
+            workers: db.settings.main_workers,
         });
     }
 
@@ -1678,7 +1679,7 @@ async fn group_clients_get(
         .groups
         .get(&id)
         .and_then(|g| g.vk_token.as_deref())
-        .unwrap_or(&db.vk_access_token);
+        .unwrap_or(&db.settings.vk_access_token);
     let list: Vec<ClientInfo> = db
         .passwords
         .iter()
@@ -1782,7 +1783,7 @@ async fn clients_create(
 
     let (password, expires, revision, link, sub_uuid) = {
         let mut db = state.app.db.write().await;
-        if request.vk_token && db.vk_access_token.is_empty() {
+        if request.vk_token && db.settings.vk_access_token.is_empty() {
             return (StatusCode::BAD_REQUEST, "configure a VK token first").into_response();
         }
         db.passwords.retain(|_, entry| !is_expired(entry));
@@ -1815,14 +1816,14 @@ async fn clients_create(
                 )
                     .into_response();
             }
-            if db.passwords.contains_key(pw) || pw == db.main_password {
+            if db.passwords.contains_key(pw) || pw == db.settings.main_password {
                 return (StatusCode::BAD_REQUEST, "password already exists").into_response();
             }
             pw.to_string()
         } else {
             let candidate = (0..64)
                 .map(|_| random_password())
-                .find(|c| !db.passwords.contains_key(c) && c != &db.main_password);
+                .find(|c| !db.passwords.contains_key(c) && c != &db.settings.main_password);
             let Some(p) = candidate else {
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
@@ -1863,7 +1864,7 @@ async fn clients_create(
             &password,
             &vk_hashes,
             request.vk_token,
-            &db.vk_access_token,
+            &db.settings.vk_access_token,
         );
         let revision = state.app.db_persistence.submit(db.clone());
         drop(db);
@@ -1915,13 +1916,13 @@ async fn client_update(
 
     let revision = {
         let mut db = state.app.db.write().await;
-        if request.vk_token && db.vk_access_token.is_empty() {
+        if request.vk_token && db.settings.vk_access_token.is_empty() {
             return (StatusCode::BAD_REQUEST, "configure a VK token first").into_response();
         }
-        if secret_eq(&password, &db.main_password) {
-            db.main_vk_hashes = vk_hashes;
-            db.main_vk_token_enabled = request.vk_token;
-            db.main_workers = validated_workers;
+        if secret_eq(&password, &db.settings.main_password) {
+            db.settings.main_vk_hashes = vk_hashes;
+            db.settings.main_vk_token_enabled = request.vk_token;
+            db.settings.main_workers = validated_workers;
         } else {
             let current_group_id = match db.passwords.get(&password) {
                 Some(e) => e.group_id.clone(),
@@ -2043,13 +2044,13 @@ async fn client_get(
     let db = state.app.db.read().await;
     let host = resolve_client_host(&headers, &state).await;
 
-    if secret_eq(&password, &db.main_password) {
+    if secret_eq(&password, &db.settings.main_password) {
         let mut session_up = 0;
         let mut session_down = 0;
         let mut active_sessions = 0;
         for entry in &state.app.sessions {
             let sess = entry.value();
-            if secret_eq(&sess.password, &db.main_password) {
+            if secret_eq(&sess.password, &db.settings.main_password) {
                 active_sessions += 1;
                 session_up += sess.up_bytes.load(Ordering::Relaxed);
                 session_down += sess.down_bytes.load(Ordering::Relaxed);
@@ -2058,7 +2059,7 @@ async fn client_get(
 
         let main_peer_port = state.app.listen.port();
         let info = ClientInfo {
-            password: db.main_password.clone(),
+            password: db.settings.main_password.clone(),
             up: db.main_traffic_counters.up_bytes.saturating_add(session_up),
             down: db
                 .main_traffic_counters
@@ -2071,19 +2072,19 @@ async fn client_get(
             ports: String::new(),
             ip: "10.66.67.2".to_string(),
             name: "Главный пароль".to_string(),
-            vk_hashes: if db.main_vk_hashes.is_empty() {
-                db.vk_hashes.clone()
+            vk_hashes: if db.settings.main_vk_hashes.is_empty() {
+                db.settings.vk_hashes.clone()
             } else {
-                db.main_vk_hashes.clone()
+                db.settings.main_vk_hashes.clone()
             },
-            vk_token: db.main_vk_token_enabled,
+            vk_token: db.settings.main_vk_token_enabled,
             peer_port: main_peer_port,
             local_port: 0,
             group_id: String::new(),
-            routing_rule_id: db.main_routing_rule_id.clone(),
+            routing_rule_id: db.settings.main_routing_rule_id.clone(),
             link: make_main_link(&host, main_peer_port, &db),
-            sub_uuid: db.main_sub_uuid.clone(),
-            workers: db.main_workers,
+            sub_uuid: db.settings.main_sub_uuid.clone(),
+            workers: db.settings.main_workers,
         };
         return Json(info).into_response();
     }
@@ -2121,7 +2122,7 @@ async fn client_get(
                 client_peer_port,
                 &password,
                 entry,
-                &db.vk_access_token,
+                &db.settings.vk_access_token,
             ),
             sub_uuid: entry.sub_uuid.clone(),
             workers: entry.workers,
@@ -2138,7 +2139,7 @@ async fn client_reset_traffic(
 ) -> Response {
     let result = {
         let mut db = state.app.db.write().await;
-        if secret_eq(&password, &db.main_password) {
+        if secret_eq(&password, &db.settings.main_password) {
             db.main_traffic_counters = model::TrafficCounters::default();
             for s in &state.app.sessions {
                 if s.value().password == password {
@@ -2244,7 +2245,7 @@ async fn api_links_get(State(state): State<WebState>, headers: HeaderMap) -> imp
                     client_peer_port,
                     password,
                     entry,
-                    &db.vk_access_token,
+                    &db.settings.vk_access_token,
                 ),
                 expires: entry.expires_at,
                 peer_port: client_peer_port,
@@ -2253,16 +2254,16 @@ async fn api_links_get(State(state): State<WebState>, headers: HeaderMap) -> imp
             }
         })
         .collect();
-    if !db.main_password.is_empty() {
+    if !db.settings.main_password.is_empty() {
         let main_peer_port = state.app.listen.port();
         list.push(ClientLinkItem {
             name: "Владелец".to_owned(),
-            password: db.main_password.clone(),
+            password: db.settings.main_password.clone(),
             link: make_main_link(&host, main_peer_port, &db),
             expires: 0,
             peer_port: main_peer_port,
             group_id: String::new(),
-            sub_uuid: db.main_sub_uuid.clone(),
+            sub_uuid: db.settings.main_sub_uuid.clone(),
         });
     }
     drop(db);
@@ -2302,17 +2303,17 @@ async fn api_links_batch_vk(
     let revision = {
         let mut db = state.app.db.write().await;
         if let Some(ref t) = token {
-            db.vk_access_token.clone_from(t);
+            db.settings.vk_access_token.clone_from(t);
         }
         if let Some(ref h) = hashes {
-            db.vk_hashes.clone_from(h);
+            db.settings.vk_hashes.clone_from(h);
         }
         if apply_all {
             if let Some(ref h) = hashes {
-                db.main_vk_hashes.clone_from(h);
+                db.settings.main_vk_hashes.clone_from(h);
             }
             if let Some(ref t) = token {
-                db.main_vk_token_enabled = !t.is_empty();
+                db.settings.main_vk_token_enabled = !t.is_empty();
             }
             for entry in db.passwords.values_mut() {
                 if let Some(ref h) = hashes {
@@ -2359,12 +2360,12 @@ async fn api_client_vk_update(
     };
     let revision = {
         let mut db = state.app.db.write().await;
-        if secret_eq(&password, &db.main_password) {
+        if secret_eq(&password, &db.settings.main_password) {
             if let Some(h) = hashes {
-                db.main_vk_hashes = h;
+                db.settings.main_vk_hashes = h;
             }
             if let Some(token_enabled) = request.vk_token {
-                db.main_vk_token_enabled = token_enabled;
+                db.settings.main_vk_token_enabled = token_enabled;
             }
         } else {
             let Some(entry) = db.passwords.get_mut(&password) else {
@@ -2420,9 +2421,9 @@ async fn api_settings_dns(
     };
     let (revision, applied_dns) = {
         let mut db = state.app.db.write().await;
-        let applied_dns = (db.dns != dns.0).then(|| dns.0.clone());
-        db.dns = dns.0;
-        db.dns_provider = dns.1;
+        let applied_dns = (db.settings.dns != dns.0).then(|| dns.0.clone());
+        db.settings.dns = dns.0;
+        db.settings.dns_provider = dns.1;
         (state.app.db_persistence.submit(db.clone()), applied_dns)
     };
     if let Err(response) = wait_for_persistence(&state, revision).await {
@@ -2492,8 +2493,8 @@ async fn api_settings_master_password(
             )
                 .into_response();
         }
-        let retired = (db.main_password != request.password)
-            .then(|| std::mem::replace(&mut db.main_password, request.password));
+        let retired = (db.settings.main_password != request.password)
+            .then(|| std::mem::replace(&mut db.settings.main_password, request.password));
         (state.app.db_persistence.submit(db.clone()), retired)
     };
     if let Err(response) = wait_for_persistence(&state, revision).await {
@@ -2584,12 +2585,12 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
     let export = ServerExportData {
         version: 1,
         exported_at: now(),
-        main_password: db.main_password.clone(),
-        dns: db.dns.clone(),
-        dns_provider: db.dns_provider.clone(),
-        auto_restart_interval_hours: db.auto_restart_interval_hours,
-        vk_access_token: db.vk_access_token.clone(),
-        vk_hashes: db.vk_hashes.clone(),
+        main_password: db.settings.main_password.clone(),
+        dns: db.settings.dns.clone(),
+        dns_provider: db.settings.dns_provider.clone(),
+        auto_restart_interval_hours: db.settings.auto_restart_interval_hours,
+        vk_access_token: db.settings.vk_access_token.clone(),
+        vk_hashes: db.settings.vk_hashes.clone(),
         groups: db.groups.clone(),
         routing_rules: db.routing_rules.clone(),
         clients,
@@ -2689,22 +2690,22 @@ async fn api_import_post(
         if do_settings {
             if !export.main_password.is_empty() && !db.passwords.contains_key(&export.main_password)
             {
-                db.main_password = export.main_password;
+                db.settings.main_password = export.main_password;
             }
             if !export.dns.is_empty() {
-                applied_dns = (db.dns != export.dns).then(|| export.dns.clone());
-                db.dns = export.dns;
-                db.dns_provider = export.dns_provider;
+                applied_dns = (db.settings.dns != export.dns).then(|| export.dns.clone());
+                db.settings.dns = export.dns;
+                db.settings.dns_provider = export.dns_provider;
             }
             if let Some(hours) = export.auto_restart_interval_hours {
                 db.set_auto_restart_interval_hours(hours);
                 applied_interval = Some(hours);
             }
             if !export.vk_access_token.is_empty() {
-                db.vk_access_token = export.vk_access_token;
+                db.settings.vk_access_token = export.vk_access_token;
             }
             if !export.vk_hashes.is_empty() {
-                db.vk_hashes = export.vk_hashes;
+                db.settings.vk_hashes = export.vk_hashes;
             }
         }
         state.app.db_persistence.submit(db.clone())
@@ -3018,7 +3019,9 @@ async fn client_sub_page(
     let db = state.app.db.read().await;
     let host = resolve_client_host(&headers, &state).await;
 
-    if !db.main_sub_uuid.is_empty() && db.main_sub_uuid == sub_uuid && !db.main_password.is_empty()
+    if !db.settings.main_sub_uuid.is_empty()
+        && db.settings.main_sub_uuid == sub_uuid
+        && !db.settings.main_password.is_empty()
     {
         let main_peer_port = state.app.listen.port();
         let link = make_main_link(&host, main_peer_port, &db);
@@ -3041,12 +3044,12 @@ async fn client_sub_page(
         entry.dtls_port
     };
     let effective_vk_token = if entry.group_id.is_empty() {
-        &db.vk_access_token
+        &db.settings.vk_access_token
     } else {
         db.groups
             .get(&entry.group_id)
             .and_then(|g| g.vk_token.as_deref())
-            .unwrap_or(&db.vk_access_token)
+            .unwrap_or(&db.settings.vk_access_token)
     };
     let link = make_entry_link(&host, client_peer_port, password, entry, effective_vk_token);
     let client_name = if entry.name.is_empty() {
@@ -3073,7 +3076,9 @@ async fn client_sub_json(
     let db = state.app.db.read().await;
     let host = resolve_client_host(&headers, &state).await;
 
-    if !db.main_sub_uuid.is_empty() && db.main_sub_uuid == sub_uuid && !db.main_password.is_empty()
+    if !db.settings.main_sub_uuid.is_empty()
+        && db.settings.main_sub_uuid == sub_uuid
+        && !db.settings.main_password.is_empty()
     {
         let main_peer_port = state.app.listen.port();
         let link = make_main_link(&host, main_peer_port, &db);
@@ -3083,7 +3088,7 @@ async fn client_sub_json(
                 "ok": true,
                 "name": "Владелец",
                 "link": link,
-                "sub_uuid": db.main_sub_uuid,
+                "sub_uuid": db.settings.main_sub_uuid,
             })),
         )
             .into_response();
@@ -3105,12 +3110,12 @@ async fn client_sub_json(
         entry.dtls_port
     };
     let effective_vk_token = if entry.group_id.is_empty() {
-        &db.vk_access_token
+        &db.settings.vk_access_token
     } else {
         db.groups
             .get(&entry.group_id)
             .and_then(|g| g.vk_token.as_deref())
-            .unwrap_or(&db.vk_access_token)
+            .unwrap_or(&db.settings.vk_access_token)
     };
     let link = make_entry_link(&host, client_peer_port, password, entry, effective_vk_token);
     let client_name = if entry.name.is_empty() {
@@ -3163,7 +3168,10 @@ async fn group_sub_page(
     };
 
     let host = resolve_client_host(&headers, &state).await;
-    let effective_vk_token = group.vk_token.as_deref().unwrap_or(&db.vk_access_token);
+    let effective_vk_token = group
+        .vk_token
+        .as_deref()
+        .unwrap_or(&db.settings.vk_access_token);
     let mut items = Vec::new();
     for (password, entry) in &db.passwords {
         if entry.group_id == group.id {
@@ -3218,7 +3226,10 @@ async fn group_sub_json(
     };
 
     let host = resolve_client_host(&headers, &state).await;
-    let effective_vk_token = group.vk_token.as_deref().unwrap_or(&db.vk_access_token);
+    let effective_vk_token = group
+        .vk_token
+        .as_deref()
+        .unwrap_or(&db.settings.vk_access_token);
     let mut items = Vec::new();
     for (password, entry) in &db.passwords {
         if entry.group_id == group.id {
@@ -3273,7 +3284,7 @@ async fn universal_sub_json(
     }
     let is_client = {
         let db = state.app.db.read().await;
-        (!db.main_sub_uuid.is_empty() && db.main_sub_uuid == trimmed)
+        (!db.settings.main_sub_uuid.is_empty() && db.settings.main_sub_uuid == trimmed)
             || db
                 .passwords
                 .values()
@@ -3303,9 +3314,9 @@ async fn client_sub_link_regenerate(
 ) -> Response {
     let (revision, new_sub) = {
         let mut db = state.app.db.write().await;
-        if secret_eq(&password, &db.main_password) {
-            db.main_sub_uuid = model::random_uuid_v4();
-            let new_sub = db.main_sub_uuid.clone();
+        if secret_eq(&password, &db.settings.main_password) {
+            db.settings.main_sub_uuid = model::random_uuid_v4();
+            let new_sub = db.settings.main_sub_uuid.clone();
             let rev = state.app.db_persistence.submit(db.clone());
             (rev, new_sub)
         } else if let Some(entry) = db.passwords.get_mut(&password) {
@@ -3462,7 +3473,7 @@ async fn api_clients_batch_reset_traffic(
     let revision = {
         let mut db = state.app.db.write().await;
         for pwd in &req.passwords {
-            if pwd == &db.main_password {
+            if pwd == &db.settings.main_password {
                 db.main_traffic_counters = model::TrafficCounters::default();
                 updated += 1;
             } else if let Some(entry) = db.passwords.get_mut(pwd) {
@@ -3606,8 +3617,11 @@ async fn group_admin_data_get(
         server_ip.clone()
     };
     let peer_port = state.app.listen.port();
-    let effective_vk_token = group.vk_token.as_deref().unwrap_or(&db.vk_access_token);
-    let effective_vk_hashes = group.vk_hashes.as_deref().unwrap_or(&db.vk_hashes);
+    let effective_vk_token = group
+        .vk_token
+        .as_deref()
+        .unwrap_or(&db.settings.vk_access_token);
+    let effective_vk_hashes = group.vk_hashes.as_deref().unwrap_or(&db.settings.vk_hashes);
     let mut clients = Vec::new();
     for (pass, p_entry) in &db.passwords {
         if p_entry.group_id == group.id {
@@ -4101,8 +4115,8 @@ async fn routing_rules_get(State(state): State<WebState>) -> Response {
             }
         }
         let mut assigned_clients = Vec::new();
-        if !db.main_password.is_empty() && db.main_routing_rule_id == *id {
-            assigned_clients.push(db.main_password.clone());
+        if !db.settings.main_password.is_empty() && db.settings.main_routing_rule_id == *id {
+            assigned_clients.push(db.settings.main_password.clone());
         }
         for (pass, entry) in &db.passwords {
             if entry.routing_rule_id == *id {
@@ -4256,8 +4270,10 @@ async fn routing_rules_create(
                 p.routing_rule_id.clone_from(&id);
             }
         }
-        if !db.main_password.is_empty() && assigned_clients.contains(&db.main_password) {
-            db.main_routing_rule_id.clone_from(&id);
+        if !db.settings.main_password.is_empty()
+            && assigned_clients.contains(&db.settings.main_password)
+        {
+            db.settings.main_routing_rule_id.clone_from(&id);
         }
         db.routing_rules.insert(id, rule.clone());
         state.app.db_persistence.submit(db.clone())
@@ -4337,11 +4353,11 @@ async fn routing_rules_update(
                 entry.routing_rule_id.clear();
             }
         }
-        if !db.main_password.is_empty() {
-            if assigned_clients.contains(&db.main_password) {
-                db.main_routing_rule_id.clone_from(&id);
-            } else if db.main_routing_rule_id == id {
-                db.main_routing_rule_id.clear();
+        if !db.settings.main_password.is_empty() {
+            if assigned_clients.contains(&db.settings.main_password) {
+                db.settings.main_routing_rule_id.clone_from(&id);
+            } else if db.settings.main_routing_rule_id == id {
+                db.settings.main_routing_rule_id.clear();
             }
         }
         state.app.db_persistence.submit(db.clone())
@@ -4368,8 +4384,8 @@ async fn routing_rules_delete(State(state): State<WebState>, Path(id): Path<Stri
                 entry.routing_rule_id.clear();
             }
         }
-        if db.main_routing_rule_id == id {
-            db.main_routing_rule_id.clear();
+        if db.settings.main_routing_rule_id == id {
+            db.settings.main_routing_rule_id.clear();
         }
         state.app.db_persistence.submit(db.clone())
     };
@@ -4818,7 +4834,7 @@ async fn is_valid_secret_path(raw_path: &str, app: &Arc<App>) -> bool {
     let first_segment = trimmed.split('/').next().unwrap_or("");
     if !first_segment.is_empty() {
         let db = app.db.read().await;
-        if !db.main_sub_uuid.is_empty() && db.main_sub_uuid == first_segment {
+        if !db.settings.main_sub_uuid.is_empty() && db.settings.main_sub_uuid == first_segment {
             return true;
         }
         if db
@@ -4998,7 +5014,7 @@ async fn logs_toggle(
 ) -> Response {
     let revision = {
         let mut db = state.app.db.write().await;
-        db.logging_active = Some(request.active);
+        db.settings.logging_active = Some(request.active);
         state.app.db_persistence.submit(db.clone())
     };
     if let Err(response) = wait_for_persistence(&state, revision).await {
@@ -5035,29 +5051,33 @@ struct ProfileRequest {
 }
 
 async fn local_proxy_get(State(state): State<WebState>) -> impl IntoResponse {
-    let (proxy_state, active, tcp_sessions, udp_flows) = {
+    let (active_profile_id, profiles, active, tcp_sessions, udp_flows) = {
         let db = state.app.db.read().await;
         let route = state.app.proxy_route.read().await;
         let active = route.as_ref().is_some_and(|r| r.is_alive());
         let (tcp_sessions, udp_flows) = route.as_ref().map_or((0, 0), |r| r.stats_snapshot());
         drop(route);
-        (db.local_proxy.clone(), active, tcp_sessions, udp_flows)
+        (
+            db.settings.active_profile_id.clone(),
+            db.proxy_profiles
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "port": p.port,
+                        "username": p.username,
+                        "password": p.password,
+                    })
+                })
+                .collect::<Vec<serde_json::Value>>(),
+            active,
+            tcp_sessions,
+            udp_flows,
+        )
     };
-    let profiles: Vec<serde_json::Value> = proxy_state
-        .profiles
-        .iter()
-        .map(|p| {
-            serde_json::json!({
-                "id": p.id,
-                "name": p.name,
-                "port": p.port,
-                "username": p.username,
-                "password": p.password,
-            })
-        })
-        .collect();
     Json(serde_json::json!({
-        "active_profile_id": proxy_state.active_profile_id,
+        "active_profile_id": active_profile_id,
         "profiles": profiles,
         "route_active": active,
         "port_listening": state.app.proxy_port_listening.load(std::sync::atomic::Ordering::Acquire),
@@ -5096,10 +5116,10 @@ async fn local_proxy_create(
     let id = profile.id.clone();
     let revision = {
         let mut db = state.app.db.write().await;
-        if db.local_proxy.profiles.len() >= 20 {
+        if db.proxy_profiles.len() >= 20 {
             return (StatusCode::BAD_REQUEST, "Too many profiles (max 20)").into_response();
         }
-        db.local_proxy.profiles.push(profile);
+        db.proxy_profiles.push(profile);
         state.app.db_persistence.submit(db.clone())
     };
     if let Err(response) = wait_for_persistence(&state, revision).await {
@@ -5140,8 +5160,8 @@ async fn local_proxy_update(
     }
     let (was_active, revision) = {
         let mut db = state.app.db.write().await;
-        let was_active = db.local_proxy.active_profile_id == id;
-        let Some(profile) = db.local_proxy.find_profile_mut(&id) else {
+        let was_active = db.settings.active_profile_id == id;
+        let Some(profile) = db.find_profile_mut(&id) else {
             return (StatusCode::NOT_FOUND, "Profile not found").into_response();
         };
         if !request.name.is_empty() {
@@ -5171,8 +5191,8 @@ async fn local_proxy_update(
 async fn local_proxy_delete(State(state): State<WebState>, Path(id): Path<String>) -> Response {
     let (was_active, revision) = {
         let mut db = state.app.db.write().await;
-        let was_active = db.local_proxy.active_profile_id == id;
-        if !db.local_proxy.remove_profile(&id) {
+        let was_active = db.settings.active_profile_id == id;
+        if !db.remove_profile(&id) {
             return (StatusCode::NOT_FOUND, "Profile not found").into_response();
         }
         (was_active, state.app.db_persistence.submit(db.clone()))
@@ -5218,10 +5238,10 @@ async fn wait_proxy_route_applied(state: &WebState, want_active: bool) -> Result
 async fn local_proxy_activate(State(state): State<WebState>, Path(id): Path<String>) -> Response {
     let revision = {
         let mut db = state.app.db.write().await;
-        if db.local_proxy.find_profile(&id).is_none() {
+        if db.find_profile(&id).is_none() {
             return (StatusCode::NOT_FOUND, "Profile not found").into_response();
         }
-        db.local_proxy.active_profile_id.clone_from(&id);
+        db.settings.active_profile_id.clone_from(&id);
         state.app.db_persistence.submit(db.clone())
     };
     if let Err(response) = wait_for_persistence(&state, revision).await {
@@ -5243,7 +5263,7 @@ async fn local_proxy_activate(State(state): State<WebState>, Path(id): Path<Stri
 async fn local_proxy_deactivate(State(state): State<WebState>) -> Response {
     let revision = {
         let mut db = state.app.db.write().await;
-        db.local_proxy.active_profile_id.clear();
+        db.settings.active_profile_id.clear();
         state.app.db_persistence.submit(db.clone())
     };
     if let Err(response) = wait_for_persistence(&state, revision).await {

@@ -5,8 +5,14 @@ vim.g.rustaceanvim = vim.tbl_deep_extend("force", cfg, {
 	server = {
 		default_settings = {
 			["rust-analyzer"] = {
-				cargo = {
-					target = "x86_64-unknown-linux-gnu",
+				check = {
+					overrideCommand = {
+						"cargo",
+						"zig",
+						"clippy",
+						"--all-features",
+						"--message-format=json",
+					},
 				},
 			},
 		},

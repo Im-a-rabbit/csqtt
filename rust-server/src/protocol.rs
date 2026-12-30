@@ -1714,8 +1714,8 @@ async fn build_credentials(app: &Arc<App>) -> Result<Arc<CredentialSet>> {
     let keys_to_derive = {
         let db = db_read(app).await?;
         let mut keys = Vec::new();
-        if !db.main_password.is_empty() {
-            keys.push(db.main_password.clone());
+        if !db.settings.main_password.is_empty() {
+            keys.push(db.settings.main_password.clone());
         }
         for pass in db.passwords.keys() {
             if !pass.is_empty() {
@@ -4330,7 +4330,7 @@ fn getconf_credential_access(
     if token.is_empty() {
         return Err("DENIED:wrong_password");
     }
-    if !db.main_password.is_empty() && secret_eq(&db.main_password, token) {
+    if !db.settings.main_password.is_empty() && secret_eq(&db.settings.main_password, token) {
         return Ok(CredentialAccess::Main);
     }
     if let Some((slot_key, entry)) = db.passwords.get_key_value(token) {
@@ -4348,6 +4348,7 @@ fn getconf_credential_access(
 fn resolve_worker_limit_access(db: &Database, access: &CredentialAccess) -> Option<u32> {
     match access {
         CredentialAccess::Main => db
+            .settings
             .main_workers
             .filter(|&w| (3..=u32::from(MAX_STREAM_WORKERS_U16)).contains(&w)),
         CredentialAccess::Slot(key) => {
@@ -4376,10 +4377,10 @@ fn resolve_routing_rule_access<'a>(
 ) -> Option<&'a crate::model::RoutingRule> {
     match access {
         CredentialAccess::Main => {
-            if db.main_routing_rule_id.is_empty() {
+            if db.settings.main_routing_rule_id.is_empty() {
                 None
             } else {
-                db.routing_rules.get(&db.main_routing_rule_id)
+                db.routing_rules.get(&db.settings.main_routing_rule_id)
             }
         }
         CredentialAccess::Slot(key) => {
@@ -5139,7 +5140,7 @@ fn disconnect_request_authorized(
         && secret_eq(&requester.password, password)
         && requester.session_salt == target_salt
         && epoch.matches(requester.generation_id, target_salt)
-        && (secret_eq(password, &db.main_password) || db.passwords.contains_key(password))
+        && (secret_eq(password, &db.settings.main_password) || db.passwords.contains_key(password))
 }
 
 async fn handle_disconnect(
@@ -5229,7 +5230,7 @@ pub async fn flush_traffic(app: &Arc<App>) {
             traffic
                 .passwords
                 .insert(session.password.clone(), password.traffic_counters);
-        } else if session.password == db.main_password {
+        } else if session.password == db.settings.main_password {
             db.main_traffic_counters.up_bytes =
                 db.main_traffic_counters.up_bytes.saturating_add(up);
             db.main_traffic_counters.down_bytes =
@@ -5397,10 +5398,8 @@ mod tests {
 
     #[test]
     fn password_authentication_authorizes_main_and_slots() {
-        let mut db = Database {
-            main_password: "OwnerSecretPass1".to_owned(),
-            ..Database::default()
-        };
+        let mut db = Database::default();
+        db.settings.main_password = "OwnerSecretPass1".to_owned();
         db.passwords.insert(
             "SlotSecretPass01".to_owned(),
             PasswordEntry {
@@ -6048,10 +6047,8 @@ mod tests {
 
     #[test]
     fn test_two_stage_handshake_getworkers_parsing_and_limits() {
-        let mut db = Database {
-            main_workers: Some(15),
-            ..Database::default()
-        };
+        let mut db = Database::default();
+        db.settings.main_workers = Some(15);
         db.passwords.insert(
             "client-key".to_string(),
             PasswordEntry {

@@ -404,13 +404,13 @@ async fn async_main(args: ArgsInner) -> Result<()> {
 
     let database = open_database(&args.config_dir)?;
     let mut db = load_database(&database)?;
-    db.admin_id.clear();
-    db.bot_token.clear();
+    db.settings.admin_id.clear();
+    db.settings.bot_token.clear();
     db.web_sessions.clear();
 
     let overrides_path = args.config_dir.join("deploy-overrides.json");
     let deploy_overrides_present = overrides_path.exists();
-    db.main_password = if args.password.is_empty() {
+    db.settings.main_password = if args.password.is_empty() {
         if deploy_overrides_present {
             let text = std::fs::read_to_string(&overrides_path)
                 .with_context(|| format!("read {}", overrides_path.display()))?;
@@ -426,27 +426,28 @@ async fn async_main(args: ArgsInner) -> Result<()> {
         args.password
     };
 
-    let runtime_dns = if let Some(configured) =
-        args.dns.as_deref().filter(|value| !value.trim().is_empty())
-    {
-        normalize_dns(configured)?
-    } else if let Some(known_dns) = web_panel::provider_dns_by_id(&db.dns_provider) {
-        known_dns
-    } else if (deploy_overrides_present && db.dns_provider != "custom") || !db.dns.trim().is_empty()
-    {
-        web_panel::deploy_dns_profile_or_yandex(&db.dns)
-    } else {
-        "77.88.8.8,77.88.8.1".to_owned()
-    };
-    db.dns = runtime_dns.clone();
-    db.dns_provider =
-        if db.dns_provider == "custom" || web_panel::dns_provider_is_known(&db.dns_provider) {
-            db.dns_provider.clone()
+    let runtime_dns =
+        if let Some(configured) = args.dns.as_deref().filter(|value| !value.trim().is_empty()) {
+            normalize_dns(configured)?
+        } else if let Some(known_dns) = web_panel::provider_dns_by_id(&db.settings.dns_provider) {
+            known_dns
+        } else if (deploy_overrides_present && db.settings.dns_provider != "custom")
+            || !db.settings.dns.trim().is_empty()
+        {
+            web_panel::deploy_dns_profile_or_yandex(&db.settings.dns)
         } else {
-            web_panel::dns_provider_id(&db.dns)
-                .unwrap_or("custom")
-                .to_owned()
+            "77.88.8.8,77.88.8.1".to_owned()
         };
+    db.settings.dns = runtime_dns.clone();
+    db.settings.dns_provider = if db.settings.dns_provider == "custom"
+        || web_panel::dns_provider_is_known(&db.settings.dns_provider)
+    {
+        db.settings.dns_provider.clone()
+    } else {
+        web_panel::dns_provider_id(&db.settings.dns)
+            .unwrap_or("custom")
+            .to_owned()
+    };
     if !matches!(db.auto_restart_interval_hours(), 0 | 12 | 24 | 48 | 72) {
         db.set_auto_restart_interval_hours(DEFAULT_AUTO_RESTART_INTERVAL_HOURS);
     }
@@ -471,10 +472,10 @@ async fn async_main(args: ArgsInner) -> Result<()> {
 
     let web_sessions = DashMap::new();
 
-    let logging_active_val = db.logging_active.unwrap_or(true);
+    let logging_active_val = db.settings.logging_active.unwrap_or(true);
     let (auto_restart_interval_tx, auto_restart_interval_rx) =
         tokio::sync::watch::channel(db.auto_restart_interval_hours());
-    let startup_main_password = db.main_password.clone();
+    let startup_main_password = db.settings.main_password.clone();
     let initial_public_ip = args.public_ip.trim().to_string();
     let public_ip_arc = Arc::new(RwLock::new(initial_public_ip));
     let app = Arc::new(App {
@@ -1380,7 +1381,7 @@ async fn local_proxy_monitor_loop(app: Arc<App>) {
         let _operation = app.proxy_operation.lock().await;
         let profile = {
             let db = app.db.read().await;
-            db.local_proxy.active_profile().cloned()
+            db.active_profile().cloned()
         };
 
         let Some(profile) = profile else {
