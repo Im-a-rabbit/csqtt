@@ -5063,9 +5063,9 @@ async fn local_proxy_get(State(state): State<WebState>) -> impl IntoResponse {
             db.settings.active_profile_id.clone(),
             db.proxy_profiles
                 .iter()
-                .map(|p| {
+                .map(|(id, p)| {
                     serde_json::json!({
-                        "id": p.id,
+                        "id": id,
                         "name": p.name,
                         "port": p.port,
                         "username": p.username,
@@ -5101,8 +5101,8 @@ async fn local_proxy_create(
     } else {
         request.port
     };
+    let id = crate::model::LocalProxyProfile::new_id();
     let profile = crate::model::LocalProxyProfile {
-        id: crate::model::LocalProxyProfile::new_id(),
         name: if request.name.is_empty() {
             format!("SOCKS5 :{port}")
         } else {
@@ -5115,13 +5115,12 @@ async fn local_proxy_create(
     if let Err(error) = profile.validate() {
         return (StatusCode::BAD_REQUEST, error.to_string()).into_response();
     }
-    let id = profile.id.clone();
     let revision = {
         let mut db = state.app.db.write().await;
         if db.proxy_profiles.len() >= 20 {
             return (StatusCode::BAD_REQUEST, "Too many profiles (max 20)").into_response();
         }
-        db.proxy_profiles.push(profile);
+        db.proxy_profiles.insert(id.clone(), profile);
         state.app.db_persistence.submit(db.clone())
     };
     if let Err(response) = wait_for_persistence(&state, revision).await {
@@ -5151,7 +5150,6 @@ async fn local_proxy_update(
         request.port
     };
     let temp_profile = crate::model::LocalProxyProfile {
-        id: id.clone(),
         name: request.name.clone(),
         port,
         username: request.username.clone(),

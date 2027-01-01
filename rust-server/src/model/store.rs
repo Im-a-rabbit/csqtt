@@ -29,8 +29,11 @@ pub const COUNTERS_TABLE: TableDefinition<'_, &str, TrafficCounters> =
 pub const PASSWORDS_TABLE: RowTable<'_, PasswordEntry> = TableDefinition::new("passwords");
 pub const CLIENT_GROUPS_TABLE: RowTable<'_, ClientGroup> = TableDefinition::new("client_groups");
 pub const ROUTING_RULES_TABLE: RowTable<'_, RoutingRule> = TableDefinition::new("routing_rules");
-pub const LOCAL_PROXY_PROFILES_TABLE: TableDefinition<'_, u64, Row<'static, LocalProxyProfile>> =
-    TableDefinition::new("local_proxy_profiles");
+pub const LOCAL_PROXY_PROFILES_TABLE: TableDefinition<
+    '_,
+    u64,
+    (&str, Row<'static, LocalProxyProfile>),
+> = TableDefinition::new("local_proxy_profiles");
 
 pub fn open_database(config_dir: &Path) -> Result<redb::Database> {
     let path = config_dir.join(DATABASE_FILE);

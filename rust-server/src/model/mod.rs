@@ -3,6 +3,7 @@ mod store;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use hkdf::Hkdf;
+use indexmap::IndexMap;
 use rand::{TryRng, rngs::SysRng};
 use redb::{ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
@@ -136,7 +137,6 @@ pub struct RoutingRule {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalProxyProfile {
-    pub id: String,
     pub name: String,
     pub port: u16,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -183,7 +183,7 @@ pub struct Database {
     pub passwords: BTreeMap<String, PasswordEntry>,
     pub groups: BTreeMap<String, ClientGroup>,
     pub routing_rules: BTreeMap<String, RoutingRule>,
-    pub proxy_profiles: Vec<LocalProxyProfile>,
+    pub proxy_profiles: IndexMap<String, LocalProxyProfile>,
     pub web_sessions: BTreeMap<String, i64>,
 }
 
@@ -254,7 +254,7 @@ impl Database {
             routing_rules.insert(id.value().to_owned(), rule);
         }
 
-        let mut proxy_profiles = Vec::new();
+        let mut proxy_profiles = IndexMap::new();
         for item in read_txn
             .open_table(LOCAL_PROXY_PROFILES_TABLE)
             .context("open local_proxy_profiles table")?
@@ -262,8 +262,8 @@ impl Database {
             .context("iterate local proxy profiles")?
         {
             let (_, encoded) = item.context("read local proxy profile row")?;
-            let row = encoded.value().into_result()?;
-            proxy_profiles.push(row);
+            let (id, row) = encoded.value();
+            proxy_profiles.insert(id.to_owned(), row.into_result()?);
         }
 
         let mut db = Self {
@@ -281,7 +281,7 @@ impl Database {
     }
 
     fn normalize_profiles(&mut self) {
-        for profile in &mut self.proxy_profiles {
+        for profile in self.proxy_profiles.values_mut() {
             if profile.port == 0 {
                 profile.port = DEFAULT_LOCAL_PROXY_PORT;
             }
@@ -289,8 +289,8 @@ impl Database {
         if !self.settings.active_profile_id.is_empty()
             && self
                 .proxy_profiles
-                .iter()
-                .all(|p| p.id != self.settings.active_profile_id)
+                .keys()
+                .all(|id| id != self.settings.active_profile_id.as_str())
         {
             self.settings.active_profile_id.clear();
         }
@@ -302,24 +302,27 @@ impl Database {
         }
         self.proxy_profiles
             .iter()
-            .find(|p| p.id == self.settings.active_profile_id)
+            .find(|(id, _)| id.as_str() == self.settings.active_profile_id.as_str())
+            .map(|(_, p)| p)
     }
 
     pub fn find_profile_mut(&mut self, id: &str) -> Option<&mut LocalProxyProfile> {
-        self.proxy_profiles.iter_mut().find(|p| p.id == id)
+        self.proxy_profiles.get_mut(id)
     }
 
     pub fn find_profile(&self, id: &str) -> Option<&LocalProxyProfile> {
-        self.proxy_profiles.iter().find(|p| p.id == id)
+        self.proxy_profiles.get(id)
     }
 
     pub fn remove_profile(&mut self, id: &str) -> bool {
-        let before = self.proxy_profiles.len();
-        self.proxy_profiles.retain(|p| p.id != id);
-        if self.settings.active_profile_id == id {
-            self.settings.active_profile_id.clear();
-        }
-        self.proxy_profiles.len() < before
+        self.proxy_profiles
+            .shift_remove(id)
+            .inspect(|_| {
+                if self.settings.active_profile_id == id {
+                    self.settings.active_profile_id.clear();
+                }
+            })
+            .is_some()
     }
 
     pub fn auto_restart_interval_hours(&self) -> u8 {
@@ -899,10 +902,10 @@ fn write_database_snapshot(database: &redb::Database, db: &Database) -> Result<(
         profiles
             .retain(|k, _| k < len)
             .context("remove stale local proxy profiles")?;
-        for (i, profile) in db.proxy_profiles.iter().enumerate() {
+        for (i, (id, profile)) in db.proxy_profiles.iter().enumerate() {
             profiles
-                .insert(i as u64, Row::from(profile))
-                .with_context(|| format!("write local proxy profile {}", profile.id))?;
+                .insert(i as u64, (id.as_str(), Row::from(profile)))
+                .with_context(|| format!("write local proxy profile {id}"))?;
         }
     }
     write_txn.commit().context("commit database transaction")?;
@@ -1003,9 +1006,10 @@ fn write_traffic(database: &redb::Database, traffic: &TrafficSnapshot) -> Result
 mod tests {
     use super::{
         Database, DatabasePersistence, LocalProxyProfile, PasswordEntry, PersistenceQueue,
-        PersistenceUpdate, Settings, TrafficCounters, TrafficSnapshot, load_database,
-        open_database, save_database,
+        PersistenceUpdate, Settings, TrafficCounters, TrafficSnapshot, open_database,
+        save_database,
     };
+    use indexmap::IndexMap;
     use std::{
         fs,
         path::PathBuf,
@@ -1031,18 +1035,20 @@ mod tests {
         }
     }
 
-    fn config() -> LocalProxyProfile {
-        LocalProxyProfile {
-            id: "test".to_owned(),
-            name: "Test".to_owned(),
-            port: 45000,
-            username: String::new(),
-            password: String::new(),
-        }
+    fn config() -> (String, LocalProxyProfile) {
+        (
+            "test".to_owned(),
+            LocalProxyProfile {
+                name: "Test".to_owned(),
+                port: 45000,
+                username: String::new(),
+                password: String::new(),
+            },
+        )
     }
     #[test]
     fn validates_proxy_credentials() {
-        let mut value = config();
+        let mut value = config().1;
         assert!(value.validate().is_ok());
         value.password = "password".to_owned();
         assert!(value.validate().is_err());
@@ -1066,7 +1072,7 @@ mod tests {
         save_database(&handle, &database).expect("save database");
         handle.close().expect("close database");
         let reopened = open_database(&dir.0).unwrap();
-        let restored = load_database(&reopened).expect("load database");
+        let restored = Database::load(&reopened).expect("load database");
 
         assert_eq!(restored.settings.dns, database.settings.dns);
         assert_eq!(
@@ -1097,7 +1103,7 @@ mod tests {
         save_database(&handle, &database).expect("save database");
         handle.close().expect("close database");
         let reopened = open_database(&dir.0).unwrap();
-        let restored = load_database(&reopened).expect("load database");
+        let restored = Database::load(&reopened).expect("load database");
 
         assert_eq!(restored.settings.vk_access_token, "vk1.shared-token");
         assert!(restored.passwords["client-password1"].vk_token_enabled);
@@ -1118,12 +1124,12 @@ mod tests {
         assert_eq!(database.auto_restart_interval_hours(), 0);
         save_database(&handle, &database).expect("save default interval");
 
-        let mut restored = load_database(&handle).expect("load snapshot without interval");
+        let mut restored = Database::load(&handle).expect("load snapshot without interval");
         assert_eq!(restored.auto_restart_interval_hours(), 0);
 
         restored.set_auto_restart_interval_hours(0);
         save_database(&handle, &restored).expect("save disabled interval");
-        let disabled = load_database(&handle).expect("load disabled interval");
+        let disabled = Database::load(&handle).expect("load disabled interval");
         assert_eq!(disabled.auto_restart_interval_hours(), 0);
     }
 
@@ -1147,13 +1153,13 @@ mod tests {
         );
         save_database(&handle, &database).unwrap();
 
-        let restored = load_database(&handle).unwrap();
+        let restored = Database::load(&handle).unwrap();
         assert_eq!(restored.settings.main_password, "short");
         assert!(restored.passwords.contains_key("old8pass"));
         let entry = &restored.passwords["old8pass"];
         assert_eq!(entry.ip, "10.66.67.3");
 
-        let reloaded = load_database(&handle).unwrap();
+        let reloaded = Database::load(&handle).unwrap();
         assert_eq!(
             reloaded.settings.main_password,
             restored.settings.main_password
@@ -1234,7 +1240,7 @@ mod tests {
         persistence.shutdown().unwrap();
 
         let handle = open_database(&dir.0).unwrap();
-        let restored = load_database(&handle).unwrap();
+        let restored = Database::load(&handle).unwrap();
         assert_eq!(restored.main_traffic_counters.up_bytes, 512);
     }
 
@@ -1282,7 +1288,7 @@ mod tests {
         persistence.shutdown().unwrap();
 
         let reopened = open_database(&dir.0).unwrap();
-        let restored = load_database(&reopened).unwrap();
+        let restored = Database::load(&reopened).unwrap();
         assert_eq!(
             (
                 restored.main_traffic_counters.up_bytes,
@@ -1330,7 +1336,7 @@ mod tests {
         persistence.shutdown().unwrap();
 
         let handle = open_database(&dir.0).unwrap();
-        let restored = load_database(&handle).unwrap();
+        let restored = Database::load(&handle).unwrap();
         assert_eq!(restored.main_traffic_counters.up_bytes, 4096);
     }
 
@@ -1357,7 +1363,7 @@ mod tests {
         persistence.shutdown().unwrap();
 
         let handle = open_database(&dir.0).unwrap();
-        let restored = load_database(&handle).unwrap();
+        let restored = Database::load(&handle).unwrap();
         let restored_group = restored.groups.get(&group_id).expect("group should exist");
         assert_eq!(restored_group.name, "Test Group");
         assert_eq!(restored_group.admin_uuid, "admin-uuid-456");
@@ -1497,7 +1503,7 @@ mod tests {
         persistence.shutdown().unwrap();
 
         let handle = open_database(&dir.0).unwrap();
-        let restored = super::load_database(&handle).unwrap();
+        let restored = Database::load(&handle).unwrap();
         assert_eq!(restored.settings.main_password, "owner12345678901");
         let slot = restored
             .passwords
@@ -1523,7 +1529,7 @@ mod tests {
         persistence.shutdown().expect("repeated shutdown");
 
         let handle = open_database(&dir.0).expect("reopen database");
-        let restored = load_database(&handle).expect("load database");
+        let restored = Database::load(&handle).expect("load database");
         assert_eq!(restored.settings.dns, "203.0.113.1");
     }
 
@@ -1555,7 +1561,7 @@ mod tests {
         );
         save_database(&handle, &initial).unwrap();
 
-        let db = load_database(&handle).unwrap();
+        let db = Database::load(&handle).unwrap();
         assert_eq!(db.passwords["main123456789012"].name, "Главный пароль");
         assert_eq!(db.passwords["client1234567890"].name, "Клиент");
         assert_eq!(db.passwords["client1234567890"].ip, "10.66.67.3");
@@ -1582,22 +1588,26 @@ mod tests {
                 up_bytes: 11,
                 down_bytes: 22,
             },
-            proxy_profiles: vec![
-                LocalProxyProfile {
-                    id: "profile-a".to_owned(),
-                    name: "A".to_owned(),
-                    port: 45000,
-                    username: String::new(),
-                    password: String::new(),
-                },
-                LocalProxyProfile {
-                    id: "profile-b".to_owned(),
-                    name: "B".to_owned(),
-                    port: 45001,
-                    username: "user".to_owned(),
-                    password: "secret".to_owned(),
-                },
-            ],
+            proxy_profiles: IndexMap::from([
+                (
+                    "profile-a".to_owned(),
+                    LocalProxyProfile {
+                        name: "A".to_owned(),
+                        port: 45000,
+                        username: String::new(),
+                        password: String::new(),
+                    },
+                ),
+                (
+                    "profile-b".to_owned(),
+                    LocalProxyProfile {
+                        name: "B".to_owned(),
+                        port: 45001,
+                        username: "user".to_owned(),
+                        password: "secret".to_owned(),
+                    },
+                ),
+            ]),
             ..Database::default()
         };
         database.set_auto_restart_interval_hours(12);
@@ -1642,7 +1652,7 @@ mod tests {
         );
         save_database(&handle, &database).unwrap();
 
-        let restored = load_database(&handle).unwrap();
+        let restored = Database::load(&handle).unwrap();
         assert_eq!(
             restored.settings.main_password,
             database.settings.main_password
