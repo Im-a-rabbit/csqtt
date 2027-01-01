@@ -2731,7 +2731,7 @@ async fn api_import_post(
     .into_response()
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct GroupInfo {
     id: String,
     name: String,
@@ -2747,13 +2747,13 @@ struct GroupInfo {
 async fn groups_get(State(state): State<WebState>) -> Response {
     let db = state.app.db.read().await;
     let mut list = Vec::new();
-    for group in db.groups.values() {
+    for (group_id, group) in &db.groups {
         let mut member_count = 0;
         let mut up = 0;
         let mut down = 0;
         let mut active_sessions = 0;
         for (pass, p_entry) in &db.passwords {
-            if p_entry.group_id == group.id {
+            if p_entry.group_id.as_str() == group_id {
                 member_count += 1;
                 up += p_entry.traffic_counters.up_bytes;
                 down += p_entry.traffic_counters.down_bytes;
@@ -2761,7 +2761,7 @@ async fn groups_get(State(state): State<WebState>) -> Response {
             }
         }
         list.push(GroupInfo {
-            id: group.id.clone(),
+            id: group_id.clone(),
             name: group.name.clone(),
             routing_rule_id: group.routing_rule_id.clone(),
             admin_uuid: group.admin_uuid.clone(),
@@ -2785,30 +2785,32 @@ async fn groups_create(
     State(state): State<WebState>,
     Json(request): Json<CreateGroupRequest>,
 ) -> Response {
-    let name = request.name.trim();
+    let name = request.name.trim().to_string();
     if name.is_empty() || name.len() > 64 {
         return (StatusCode::BAD_REQUEST, "invalid group name").into_response();
     }
     let id = format!("grp_{}", random_token(8));
+    let sub_uuid = model::random_uuid_v4();
     let group = ClientGroup {
-        id: id.clone(),
-        name: name.to_string(),
-        routing_rule_id: String::new(),
-        admin_uuid: String::new(),
-        sub_uuid: model::random_uuid_v4(),
-        workers: None,
-        vk_token: None,
-        vk_hashes: None,
+        name: name.clone(),
+        sub_uuid: sub_uuid.clone(),
+        ..Default::default()
     };
     let revision = {
         let mut db = state.app.db.write().await;
-        db.groups.insert(id, group.clone());
+        db.groups.insert(id.clone(), group);
         state.app.db_persistence.submit(db.clone())
     };
     if let Err(response) = wait_for_persistence(&state, revision).await {
         return response;
     }
-    Json(group).into_response()
+    Json(GroupInfo {
+        id,
+        name,
+        sub_uuid,
+        ..Default::default()
+    })
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -3158,9 +3160,9 @@ async fn group_sub_page(
     let db = state.app.db.read().await;
     let group_entry = db
         .groups
-        .values()
-        .find(|g| !g.sub_uuid.is_empty() && g.sub_uuid == group_sub_uuid);
-    let Some(group) = group_entry else {
+        .iter()
+        .find(|(_, g)| !g.sub_uuid.is_empty() && g.sub_uuid == group_sub_uuid);
+    let Some((id, group)) = group_entry else {
         if let Some(Extension(ctrl)) = token {
             ctrl.abort();
         }
@@ -3174,7 +3176,7 @@ async fn group_sub_page(
         .unwrap_or(&db.settings.vk_access_token);
     let mut items = Vec::new();
     for (password, entry) in &db.passwords {
-        if entry.group_id == group.id {
+        if entry.group_id.as_str() == id {
             let client_peer_port = if entry.dtls_port == 0 {
                 state.app.listen.port()
             } else {
@@ -3216,9 +3218,9 @@ async fn group_sub_json(
     let db = state.app.db.read().await;
     let group_entry = db
         .groups
-        .values()
-        .find(|g| !g.sub_uuid.is_empty() && g.sub_uuid == group_sub_uuid);
-    let Some(group) = group_entry else {
+        .iter()
+        .find(|(_, g)| !g.sub_uuid.is_empty() && g.sub_uuid == group_sub_uuid);
+    let Some((id, group)) = group_entry else {
         if let Some(Extension(ctrl)) = token {
             ctrl.abort();
         }
@@ -3232,7 +3234,7 @@ async fn group_sub_json(
         .unwrap_or(&db.settings.vk_access_token);
     let mut items = Vec::new();
     for (password, entry) in &db.passwords {
-        if entry.group_id == group.id {
+        if entry.group_id.as_str() == id {
             let client_peer_port = if entry.dtls_port == 0 {
                 state.app.listen.port()
             } else {
@@ -3259,7 +3261,7 @@ async fn group_sub_json(
         Json(serde_json::json!({
             "ok": true,
             "group": {
-                "id": group.id,
+                "id": id,
                 "name": group.name,
                 "sub_uuid": group.sub_uuid,
             },
@@ -3603,10 +3605,10 @@ async fn group_admin_data_get(
     Path(admin_uuid): Path<String>,
 ) -> Response {
     let db = state.app.db.read().await;
-    let Some(group) = db
+    let Some((id, group)) = db
         .groups
-        .values()
-        .find(|g| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .iter()
+        .find(|(_, g)| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
     else {
         return stealth_abort_response();
     };
@@ -3624,7 +3626,7 @@ async fn group_admin_data_get(
     let effective_vk_hashes = group.vk_hashes.as_deref().unwrap_or(&db.settings.vk_hashes);
     let mut clients = Vec::new();
     for (pass, p_entry) in &db.passwords {
-        if p_entry.group_id == group.id {
+        if p_entry.group_id.as_str() == id {
             let link = make_entry_link(&host, peer_port, pass, p_entry, effective_vk_token);
             clients.push(serde_json::json!({
                 "password": pass,
@@ -3652,7 +3654,7 @@ async fn group_admin_data_get(
         Json(serde_json::json!({
             "ok": true,
             "group": {
-                "id": group.id,
+                "id": id,
                 "name": group.name,
                 "workers": group.workers.unwrap_or(0),
                 "vk_token": effective_vk_token,
@@ -3734,9 +3736,9 @@ async fn group_admin_client_create(
     let mut db = state.app.db.write().await;
     let Some(group_id) = db
         .groups
-        .values()
-        .find(|g| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
-        .map(|g| g.id.clone())
+        .iter()
+        .find(|(_, g)| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .map(|(id, _)| id.clone())
     else {
         return stealth_abort_response();
     };
@@ -3828,14 +3830,14 @@ async fn group_admin_client_toggle(
     Path((admin_uuid, password)): Path<(String, String)>,
 ) -> Response {
     let mut db = state.app.db.write().await;
-    let Some(group) = db
+    let Some(group_id) = db
         .groups
-        .values()
-        .find(|g| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .iter()
+        .find(|(_, g)| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .map(|(id, _)| id.clone())
     else {
         return stealth_abort_response();
     };
-    let group_id = group.id.clone();
     let Some(entry) = db.passwords.get_mut(&password) else {
         return (StatusCode::NOT_FOUND, "client not found").into_response();
     };
@@ -3866,14 +3868,14 @@ async fn group_admin_client_reset_traffic(
     Path((admin_uuid, password)): Path<(String, String)>,
 ) -> Response {
     let mut db = state.app.db.write().await;
-    let Some(group) = db
+    let Some(group_id) = db
         .groups
-        .values()
-        .find(|g| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .iter()
+        .find(|(_, g)| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .map(|(id, _)| id.clone())
     else {
         return stealth_abort_response();
     };
-    let group_id = group.id.clone();
     let Some(entry) = db.passwords.get_mut(&password) else {
         return (StatusCode::NOT_FOUND, "client not found").into_response();
     };
@@ -3898,14 +3900,14 @@ async fn group_admin_client_extend(
     Path((admin_uuid, password)): Path<(String, String)>,
 ) -> Response {
     let mut db = state.app.db.write().await;
-    let Some(group) = db
+    let Some(group_id) = db
         .groups
-        .values()
-        .find(|g| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .iter()
+        .find(|(_, g)| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .map(|(id, _)| id.clone())
     else {
         return stealth_abort_response();
     };
-    let group_id = group.id.clone();
     let Some(entry) = db.passwords.get_mut(&password) else {
         return (StatusCode::NOT_FOUND, "client not found").into_response();
     };
@@ -3936,14 +3938,14 @@ async fn group_admin_client_unbind(
     Path((admin_uuid, password)): Path<(String, String)>,
 ) -> Response {
     let db = state.app.db.read().await;
-    let Some(group) = db
+    let Some(group_id) = db
         .groups
-        .values()
-        .find(|g| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .iter()
+        .find(|(_, g)| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .map(|(id, _)| id.clone())
     else {
         return stealth_abort_response();
     };
-    let group_id = group.id.clone();
     let Some(entry) = db.passwords.get(&password) else {
         return (StatusCode::NOT_FOUND, "client not found").into_response();
     };
@@ -3977,14 +3979,14 @@ async fn group_admin_client_update(
     Json(payload): Json<GroupAdminUpdateClientRequest>,
 ) -> Response {
     let mut db = state.app.db.write().await;
-    let Some(group) = db
+    let Some(group_id) = db
         .groups
-        .values()
-        .find(|g| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .iter()
+        .find(|(_, g)| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .map(|(id, _)| id.clone())
     else {
         return stealth_abort_response();
     };
-    let group_id = group.id.clone();
     let current_group_id = match db.passwords.get(&password) {
         Some(e) => e.group_id.clone(),
         None => return (StatusCode::NOT_FOUND, "client not found").into_response(),
@@ -4059,14 +4061,14 @@ async fn group_admin_client_delete(
     Path((admin_uuid, password)): Path<(String, String)>,
 ) -> Response {
     let mut db = state.app.db.write().await;
-    let Some(group) = db
+    let Some(group_id) = db
         .groups
-        .values()
-        .find(|g| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .iter()
+        .find(|(_, g)| !g.admin_uuid.is_empty() && g.admin_uuid == admin_uuid)
+        .map(|(id, _)| id.clone())
     else {
         return stealth_abort_response();
     };
-    let group_id = group.id.clone();
     let Some(entry) = db.passwords.get(&password) else {
         return (StatusCode::NOT_FOUND, "client not found").into_response();
     };
@@ -4109,9 +4111,9 @@ async fn routing_rules_get(State(state): State<WebState>) -> Response {
     let mut list = Vec::new();
     for (id, rule) in &db.routing_rules {
         let mut assigned_groups = Vec::new();
-        for group in db.groups.values() {
+        for (group_id, group) in &db.groups {
             if group.routing_rule_id == *id {
-                assigned_groups.push(group.id.clone());
+                assigned_groups.push(group_id.clone());
             }
         }
         let mut assigned_clients = Vec::new();
@@ -4339,8 +4341,8 @@ async fn routing_rules_update(
         rule.ip_is_whitelist = ip_is_whitelist;
         rule.ips = request.ips;
 
-        for group in db.groups.values_mut() {
-            if assigned_groups.contains(&group.id) {
+        for (group_id, group) in &mut db.groups {
+            if assigned_groups.contains(group_id) {
                 group.routing_rule_id.clone_from(&id);
             } else if group.routing_rule_id == id {
                 group.routing_rule_id.clear();

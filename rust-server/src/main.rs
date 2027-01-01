@@ -45,8 +45,8 @@ use clap::{
 };
 use dashmap::DashMap;
 use model::{
-    DEFAULT_AUTO_RESTART_INTERVAL_HOURS, Database, DatabasePersistence, load_database, now,
-    open_database, random_password, save_database,
+    DEFAULT_AUTO_RESTART_INTERVAL_HOURS, Database, DatabasePersistence, now, open_database,
+    random_password, save_database,
 };
 use protocol::Session;
 use std::{
@@ -403,7 +403,7 @@ async fn async_main(args: ArgsInner) -> Result<()> {
     }
 
     let database = open_database(&args.config_dir)?;
-    let mut db = load_database(&database)?;
+    let mut db = Database::load(&database)?;
     db.settings.admin_id.clear();
     db.settings.bot_token.clear();
     db.web_sessions.clear();

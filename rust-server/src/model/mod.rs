@@ -20,66 +20,12 @@ pub use store::open_database;
 use store::{
     CLIENT_GROUPS_TABLE, COUNTERS_TABLE, DATABASE_FILE, FORMAT_TABLE, FORMAT_VERSION_KEY,
     LOCAL_PROXY_PROFILES_TABLE, MAIN_TRAFFIC_KEY, PASSWORDS_TABLE, ROUTING_RULES_TABLE, Row,
+    SETTINGS_KEY, SETTINGS_TABLE,
 };
-
-use crate::model::store::{SETTINGS_KEY, SETTINGS_TABLE};
 
 const PASSWORD_LEN: usize = 16;
 const PASS_CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 pub const DEFAULT_AUTO_RESTART_INTERVAL_HOURS: u8 = 0;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrafficCounters {
-    pub up_bytes: u64,
-    pub down_bytes: u64,
-}
-
-impl redb::Value for TrafficCounters {
-    type SelfType<'a>
-        = Self
-    where
-        Self: 'a;
-
-    type AsBytes<'a>
-        = [u8; 16]
-    where
-        Self: 'a;
-
-    fn fixed_width() -> Option<usize> {
-        Some(16)
-    }
-
-    fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
-    where
-        Self: 'a,
-    {
-        let (up, down) = data.split_at(8);
-        Self {
-            up_bytes: u64::from_le_bytes(up.try_into().unwrap()),
-            down_bytes: u64::from_le_bytes(down.try_into().unwrap()),
-        }
-    }
-
-    fn as_bytes<'a, 'b: 'a>(value: &'a Self::SelfType<'b>) -> Self::AsBytes<'a>
-    where
-        Self: 'b,
-    {
-        let mut buf = [0; 16];
-        buf[0..8].copy_from_slice(&value.up_bytes.to_le_bytes());
-        buf[8..16].copy_from_slice(&value.down_bytes.to_le_bytes());
-        buf
-    }
-
-    fn type_name() -> redb::TypeName {
-        redb::TypeName::new("csqtt::TrafficCounters")
-    }
-}
-
-pub fn load_database(database: &redb::Database) -> Result<Database> {
-    let mut db = Database::read_from(database)?;
-    repair_loaded_database(database, &mut db)?;
-    Ok(db)
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -115,6 +61,121 @@ pub struct Settings {
     pub active_profile_id: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrafficCounters {
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PasswordEntry {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ip: String,
+    pub expires_at: i64,
+    pub traffic_counters: TrafficCounters,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub vk_hash: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ports: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_deactivated: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub vk_hashes: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vk_token_enabled: bool,
+    pub dtls_port: u16,
+    pub wg_port: u16,
+    pub local_port: u16,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub routing_rule_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sub_uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workers: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientGroup {
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub routing_rule_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub admin_uuid: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sub_uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workers: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vk_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vk_hashes: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Flat JSON schema with independent routing filter flags"
+)]
+pub struct RoutingRule {
+    pub name: String,
+    pub is_whitelist: bool,
+    pub packages: Vec<String>,
+    pub template_domains: bool,
+    pub direct_domains: Vec<String>,
+    pub domains_is_whitelist: bool,
+    pub ip_is_whitelist: bool,
+    pub ips: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalProxyProfile {
+    pub id: String,
+    pub name: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password: String,
+}
+
+impl LocalProxyProfile {
+    pub fn new_id() -> String {
+        let mut bytes = [0u8; 6];
+        if let Err(e) = SysRng.try_fill_bytes(&mut bytes) {
+            panic!("Error: {e}");
+        }
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.port == 0 {
+            bail!("SOCKS5 port must be in range 1-65535");
+        }
+        if self.username.len() > u8::MAX as usize || self.password.len() > u8::MAX as usize {
+            bail!("SOCKS5 username and password must not exceed 255 bytes");
+        }
+        if self.username.is_empty() && !self.password.is_empty() {
+            bail!("SOCKS5 username is required when a password is set");
+        }
+        if self
+            .username
+            .chars()
+            .chain(self.password.chars())
+            .any(char::is_control)
+        {
+            bail!("SOCKS5 credentials must not contain control characters");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Database {
     pub settings: Settings,
@@ -127,6 +188,12 @@ pub struct Database {
 }
 
 impl Database {
+    pub fn load(database: &redb::Database) -> Result<Self> {
+        let mut db = Self::read_from(database)?;
+        repair_loaded_database(database, &mut db)?;
+        Ok(db)
+    }
+
     fn read_from(database: &redb::Database) -> Result<Self> {
         let read_txn = database.begin_read().context("begin read transaction")?;
 
@@ -170,10 +237,7 @@ impl Database {
             .map(|item| {
                 let (id, encoded) = item.context("read group row")?;
                 let id = id.value();
-                let mut group = encoded.value().into_result()?;
-                if group.id != id {
-                    id.clone_into(&mut group.id);
-                }
+                let group = encoded.value().into_result()?;
                 Ok((id.to_owned(), group))
             })
             .collect::<Result<_>>()?;
@@ -186,7 +250,7 @@ impl Database {
             .context("iterate routing_rules")?
         {
             let (id, encoded) = item.context("read routing rule row")?;
-            let rule: RoutingRule = encoded.value().into_result()?;
+            let rule = encoded.value().into_result()?;
             routing_rules.insert(id.value().to_owned(), rule);
         }
 
@@ -198,7 +262,7 @@ impl Database {
             .context("iterate local proxy profiles")?
         {
             let (_, encoded) = item.context("read local proxy profile row")?;
-            let row: LocalProxyProfile = encoded.value().into_result()?;
+            let row = encoded.value().into_result()?;
             proxy_profiles.push(row);
         }
 
@@ -312,117 +376,7 @@ impl Database {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ClientGroup {
-    pub id: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub routing_rule_id: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub admin_uuid: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub sub_uuid: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workers: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vk_token: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub vk_hashes: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Flat JSON schema with independent routing filter flags"
-)]
-pub struct RoutingRule {
-    pub name: String,
-    pub is_whitelist: bool,
-    pub packages: Vec<String>,
-    pub template_domains: bool,
-    pub direct_domains: Vec<String>,
-    pub domains_is_whitelist: bool,
-    pub ip_is_whitelist: bool,
-    pub ips: Vec<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PasswordEntry {
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub ip: String,
-    pub expires_at: i64,
-    pub traffic_counters: TrafficCounters,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub vk_hash: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub ports: String,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub is_deactivated: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub name: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub vk_hashes: String,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub vk_token_enabled: bool,
-    pub dtls_port: u16,
-    pub wg_port: u16,
-    pub local_port: u16,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub group_id: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub routing_rule_id: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub sub_uuid: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workers: Option<u32>,
-}
-
 pub const DEFAULT_LOCAL_PROXY_PORT: u16 = 45000;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LocalProxyProfile {
-    pub id: String,
-    pub name: String,
-    pub port: u16,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub username: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub password: String,
-}
-
-impl LocalProxyProfile {
-    pub fn new_id() -> String {
-        let mut bytes = [0u8; 6];
-        if let Err(e) = SysRng.try_fill_bytes(&mut bytes) {
-            panic!("Error: {e}");
-        }
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        if self.port == 0 {
-            bail!("SOCKS5 port must be in range 1-65535");
-        }
-        if self.username.len() > u8::MAX as usize || self.password.len() > u8::MAX as usize {
-            bail!("SOCKS5 username and password must not exceed 255 bytes");
-        }
-        if self.username.is_empty() && !self.password.is_empty() {
-            bail!("SOCKS5 username is required when a password is set");
-        }
-        if self
-            .username
-            .chars()
-            .chain(self.password.chars())
-            .any(char::is_control)
-        {
-            bail!("SOCKS5 credentials must not contain control characters");
-        }
-        Ok(())
-    }
-}
 
 #[derive(Debug, Default)]
 pub struct TrafficSnapshot {
@@ -918,10 +872,10 @@ fn write_database_snapshot(database: &redb::Database, db: &Database) -> Result<(
         groups
             .retain(|k, _| db.groups.contains_key(k))
             .context("remove stale client groups")?;
-        for group in db.groups.values() {
+        for (id, group) in &db.groups {
             groups
-                .insert(group.id.as_str(), Row::from(group))
-                .with_context(|| format!("write group {}", group.id))?;
+                .insert(id.as_str(), Row::from(group))
+                .with_context(|| format!("write group {id}"))?;
         }
     }
     {
@@ -1389,7 +1343,6 @@ mod tests {
         db.groups.insert(
             group_id.clone(),
             super::ClientGroup {
-                id: group_id.clone(),
                 name: "Test Group".to_string(),
                 admin_uuid: "admin-uuid-456".to_string(),
                 sub_uuid: "sub-uuid-789".to_string(),
@@ -1665,7 +1618,6 @@ mod tests {
         database.groups.insert(
             "group-1".to_owned(),
             ClientGroup {
-                id: "group-1".to_owned(),
                 name: "Группа".to_owned(),
                 routing_rule_id: "rule-1".to_owned(),
                 sub_uuid: "sub-1".to_owned(),
