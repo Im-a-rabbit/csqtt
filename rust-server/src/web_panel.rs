@@ -59,8 +59,6 @@ struct CreateClientRequest {
     #[serde(default, alias = "dtls_port")]
     peer_port: Option<u16>,
     #[serde(default)]
-    local_port: Option<u16>,
-    #[serde(default)]
     group_id: Option<String>,
 }
 
@@ -177,9 +175,7 @@ fn dns_provider_by_id(id: &str) -> Option<DnsProvider> {
         .find(|provider| provider.id == id)
 }
 
-pub fn dns_provider_is_known(id: &str) -> bool {
-    dns_provider_by_id(id).is_some()
-}
+pub fn dns_provider_is_known(id: &str) -> bool { dns_provider_by_id(id).is_some() }
 
 pub fn dns_provider_id(dns: &str) -> Option<&'static str> {
     DNS_PROVIDERS
@@ -192,9 +188,7 @@ fn provider_dns(provider: DnsProvider) -> String {
     format!("{},{}", provider.primary, provider.secondary)
 }
 
-pub fn provider_dns_by_id(id: &str) -> Option<String> {
-    dns_provider_by_id(id).map(provider_dns)
-}
+pub fn provider_dns_by_id(id: &str) -> Option<String> { dns_provider_by_id(id).map(provider_dns) }
 
 fn manual_dns(primary: Option<&str>, secondary: Option<&str>) -> Result<String, &'static str> {
     let Some(primary) = primary else {
@@ -310,14 +304,11 @@ struct ClientInfo {
     expires: i64,
     active: bool,
     active_sessions: usize,
-    vk_hash: String,
-    ports: String,
     ip: String,
     name: String,
     vk_hashes: String,
     vk_token: bool,
     peer_port: u16,
-    local_port: u16,
     #[serde(default)]
     group_id: String,
     #[serde(default)]
@@ -1570,8 +1561,6 @@ async fn clients_get(
                 expires: entry.expires_at,
                 active: !entry.is_deactivated && !is_expired(entry),
                 active_sessions: count_active_sessions(&state.app.sessions, password),
-                vk_hash: entry.vk_hash.clone(),
-                ports: entry.ports.clone(),
                 ip: if entry.ip.is_empty() {
                     "10.66.67.3".to_string()
                 } else {
@@ -1581,7 +1570,6 @@ async fn clients_get(
                 vk_hashes: entry.vk_hashes.clone(),
                 vk_token: entry.vk_token_enabled,
                 peer_port: client_peer_port,
-                local_port: entry.local_port,
                 group_id: entry.group_id.clone(),
                 routing_rule_id: entry.routing_rule_id.clone(),
                 link: make_entry_link(
@@ -1618,8 +1606,6 @@ async fn clients_get(
             expires: 0,
             active: true,
             active_sessions: count_active_sessions(&state.app.sessions, &db.settings.main_password),
-            vk_hash: String::new(),
-            ports: String::new(),
             ip: "10.66.67.2".to_string(),
             name: "Владелец".to_string(),
             vk_hashes: if db.settings.main_vk_hashes.is_empty() {
@@ -1629,7 +1615,6 @@ async fn clients_get(
             },
             vk_token: db.settings.main_vk_token_enabled,
             peer_port: main_peer_port,
-            local_port: 0,
             group_id: String::new(),
             routing_rule_id: db.settings.main_routing_rule_id.clone(),
             link: make_main_link(&host, main_peer_port, &db),
@@ -1697,8 +1682,6 @@ async fn group_clients_get(
                 expires: entry.expires_at,
                 active: !entry.is_deactivated && !is_expired(entry),
                 active_sessions: count_active_sessions(&state.app.sessions, password),
-                vk_hash: entry.vk_hash.clone(),
-                ports: entry.ports.clone(),
                 ip: if entry.ip.is_empty() {
                     "10.66.67.3".to_string()
                 } else {
@@ -1708,7 +1691,6 @@ async fn group_clients_get(
                 vk_hashes: entry.vk_hashes.clone(),
                 vk_token: entry.vk_token_enabled,
                 peer_port: client_peer_port,
-                local_port: entry.local_port,
                 group_id: entry.group_id.clone(),
                 routing_rule_id: entry.routing_rule_id.clone(),
                 link: make_entry_link(&host, client_peer_port, password, entry, effective_vk_token),
@@ -1771,8 +1753,6 @@ async fn clients_create(
 
     let default_peer_port = state.app.listen.port();
     let peer_port = request.peer_port.unwrap_or(default_peer_port);
-    let local_port = request.local_port.unwrap_or(0);
-    let ports = format!("{peer_port},0,{local_port}");
     let group_id = request.group_id.unwrap_or_default();
     let validated_workers = match validate_workers(request.workers) {
         Ok(w) => w,
@@ -1843,15 +1823,11 @@ async fn clients_create(
                 ip,
                 expires_at: expires,
                 traffic_counters: model::TrafficCounters::default(),
-                vk_hash: vk_hashes.clone(),
-                ports,
                 is_deactivated: false,
                 name: client_name,
                 vk_hashes: vk_hashes.clone(),
                 vk_token_enabled: request.vk_token,
                 dtls_port: peer_port,
-                wg_port: 0,
-                local_port,
                 group_id: group_id.clone(),
                 routing_rule_id: String::new(),
                 sub_uuid: sub_uuid.clone(),
@@ -1879,7 +1855,6 @@ async fn clients_create(
         "password": password,
         "expires": expires,
         "peer_port": peer_port,
-        "local_port": local_port,
         "vk_hashes": vk_hashes,
         "vk_token": request.vk_token,
         "group_id": group_id,
@@ -1954,7 +1929,6 @@ async fn client_update(
                 entry.dtls_port
             };
             let peer_port = request.peer_port.unwrap_or(fallback_port);
-            let local_port = request.local_port.unwrap_or(0);
 
             entry.name = client_name;
             entry.expires_at = if request.days == 0 {
@@ -1962,15 +1936,11 @@ async fn client_update(
             } else {
                 now().saturating_add(request.days.saturating_mul(86400))
             };
-            entry.vk_hash.clone_from(&vk_hashes);
             entry.vk_hashes = vk_hashes;
             entry.vk_token_enabled = request.vk_token;
             entry.dtls_port = peer_port;
-            entry.wg_port = 0;
-            entry.local_port = local_port;
-            entry.ports = format!("{peer_port},0,{local_port}");
             if let Some(ref g_id) = request.group_id {
-                entry.group_id = g_id.clone();
+                entry.group_id.clone_from(g_id);
             }
             entry.workers = validated_workers;
         }
@@ -2068,8 +2038,6 @@ async fn client_get(
             expires: 0,
             active: true,
             active_sessions,
-            vk_hash: String::new(),
-            ports: String::new(),
             ip: "10.66.67.2".to_string(),
             name: "Главный пароль".to_string(),
             vk_hashes: if db.settings.main_vk_hashes.is_empty() {
@@ -2079,7 +2047,6 @@ async fn client_get(
             },
             vk_token: db.settings.main_vk_token_enabled,
             peer_port: main_peer_port,
-            local_port: 0,
             group_id: String::new(),
             routing_rule_id: db.settings.main_routing_rule_id.clone(),
             link: make_main_link(&host, main_peer_port, &db),
@@ -2103,8 +2070,6 @@ async fn client_get(
             expires: entry.expires_at,
             active: !entry.is_deactivated && !is_expired(entry),
             active_sessions,
-            vk_hash: entry.vk_hash.clone(),
-            ports: entry.ports.clone(),
             ip: if entry.ip.is_empty() {
                 "10.66.67.3".to_string()
             } else {
@@ -2114,7 +2079,6 @@ async fn client_get(
             vk_hashes: entry.vk_hashes.clone(),
             vk_token: entry.vk_token_enabled,
             peer_port: client_peer_port,
-            local_port: entry.local_port,
             group_id: entry.group_id.clone(),
             routing_rule_id: entry.routing_rule_id.clone(),
             link: make_entry_link(
@@ -2516,7 +2480,7 @@ struct ServerExportData {
     main_password: String,
     dns: String,
     dns_provider: String,
-    auto_restart_interval_hours: Option<u8>,
+    auto_restart_interval_hours: u8,
     vk_access_token: String,
     vk_hashes: String,
     groups: std::collections::BTreeMap<String, ClientGroup>,
@@ -2532,17 +2496,11 @@ struct ExportClientEntry {
     up_bytes: u64,
     down_bytes: u64,
     #[serde(default)]
-    vk_hash: String,
-    #[serde(default)]
     vk_hashes: String,
     #[serde(default)]
     vk_token_enabled: bool,
     #[serde(default)]
-    ports: String,
-    #[serde(default)]
     dtls_port: u16,
-    #[serde(default)]
-    local_port: u16,
     #[serde(default)]
     group_id: String,
     #[serde(default)]
@@ -2568,12 +2526,9 @@ async fn api_export_get(State(state): State<WebState>) -> impl IntoResponse {
             expires_at: entry.expires_at,
             up_bytes: entry.traffic_counters.up_bytes,
             down_bytes: entry.traffic_counters.down_bytes,
-            vk_hash: entry.vk_hash.clone(),
             vk_hashes: entry.vk_hashes.clone(),
             vk_token_enabled: entry.vk_token_enabled,
-            ports: entry.ports.clone(),
             dtls_port: entry.dtls_port,
-            local_port: entry.local_port,
             group_id: entry.group_id.clone(),
             routing_rule_id: entry.routing_rule_id.clone(),
             is_deactivated: entry.is_deactivated,
@@ -2662,15 +2617,11 @@ async fn api_import_post(
                                 down_bytes: c.down_bytes,
                                 up_bytes: c.up_bytes,
                             },
-                            vk_hash: c.vk_hash,
-                            ports: c.ports,
                             is_deactivated: c.is_deactivated,
                             name: client_name,
                             vk_hashes: c.vk_hashes,
                             vk_token_enabled: c.vk_token_enabled,
                             dtls_port: c.dtls_port,
-                            wg_port: 0,
-                            local_port: c.local_port,
                             group_id: c.group_id,
                             routing_rule_id: c.routing_rule_id,
                             sub_uuid,
@@ -2697,10 +2648,8 @@ async fn api_import_post(
                 db.settings.dns = export.dns;
                 db.settings.dns_provider = export.dns_provider;
             }
-            if let Some(hours) = export.auto_restart_interval_hours {
-                db.set_auto_restart_interval_hours(hours);
-                applied_interval = Some(hours);
-            }
+            db.set_auto_restart_interval_hours(export.auto_restart_interval_hours);
+            applied_interval = Some(export.auto_restart_interval_hours);
             if !export.vk_access_token.is_empty() {
                 db.settings.vk_access_token = export.vk_access_token;
             }
@@ -3640,7 +3589,6 @@ async fn group_admin_data_get(
                 "ip": if p_entry.ip.is_empty() { "10.66.67.3" } else { &p_entry.ip },
                 "device_ip": if p_entry.ip.is_empty() { "10.66.67.3" } else { &p_entry.ip },
                 "group_id": p_entry.group_id,
-                "peer_port": p_entry.wg_port,
                 "vk_hashes": p_entry.vk_hashes,
                 "vk_token": p_entry.vk_token_enabled,
                 "sub_uuid": p_entry.sub_uuid,
@@ -3783,15 +3731,11 @@ async fn group_admin_client_create(
         ip,
         expires_at,
         traffic_counters: model::TrafficCounters::default(),
-        vk_hash: String::new(),
-        ports: String::new(),
         is_deactivated: false,
         name: client_name,
         vk_hashes: String::new(),
         vk_token_enabled: false,
         dtls_port: 0,
-        wg_port: 0,
-        local_port: 0,
         group_id,
         routing_rule_id: String::new(),
         sub_uuid: sub_uuid.clone(),
@@ -4039,13 +3983,11 @@ async fn group_admin_client_update(
             Ok(v) => v,
             Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
         };
-        entry.vk_hash = vk_hashes.clone();
         entry.vk_hashes = vk_hashes;
     }
     if let Some(vt) = payload.vk_token {
         entry.vk_token_enabled = vt;
         if vt {
-            entry.vk_hash.clear();
             entry.vk_hashes.clear();
         }
     }
@@ -4565,9 +4507,7 @@ impl StealthAbortController {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
-    fn is_aborted(&self) -> bool {
-        self.aborted.load(Ordering::Relaxed)
-    }
+    fn is_aborted(&self) -> bool { self.aborted.load(Ordering::Relaxed) }
 }
 
 enum DualProtocolStream {
@@ -4606,9 +4546,7 @@ impl DualProtocolStream {
 }
 
 impl Drop for DualProtocolStream {
-    fn drop(&mut self) {
-        self.controller().detach();
-    }
+    fn drop(&mut self) { self.controller().detach(); }
 }
 
 impl tokio::io::AsyncRead for DualProtocolStream {
@@ -5016,7 +4954,7 @@ async fn logs_toggle(
 ) -> Response {
     let revision = {
         let mut db = state.app.db.write().await;
-        db.settings.logging_active = Some(request.active);
+        db.settings.logging_active = request.active;
         state.app.db_persistence.submit(db.clone())
     };
     if let Err(response) = wait_for_persistence(&state, revision).await {

@@ -33,14 +33,10 @@ enum UdpDatagramMode {
 
 impl UdpDatagramMode {
     #[expect(clippy::unused_self)]
-    const fn label(self) -> &'static str {
-        "recvmmsg/sendmmsg"
-    }
+    const fn label(self) -> &'static str { "recvmmsg/sendmmsg" }
 }
 
-const fn configured_udp_datagram_mode() -> UdpDatagramMode {
-    UdpDatagramMode::Batch
-}
+const fn configured_udp_datagram_mode() -> UdpDatagramMode { UdpDatagramMode::Batch }
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IoCounters {
@@ -77,17 +73,11 @@ pub struct IoCounters {
 struct ControlBuffer([u8; UDP_CONTROL_BYTES]);
 
 impl ControlBuffer {
-    const fn new() -> Self {
-        Self([0; UDP_CONTROL_BYTES])
-    }
+    const fn new() -> Self { Self([0; UDP_CONTROL_BYTES]) }
 
-    const fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.0.as_mut_ptr()
-    }
+    const fn as_mut_ptr(&mut self) -> *mut u8 { self.0.as_mut_ptr() }
 
-    const fn len(&self) -> usize {
-        self.0.len()
-    }
+    const fn len(&self) -> usize { self.0.len() }
 }
 
 struct UdpTxSlot {
@@ -127,17 +117,13 @@ struct TunTxSlot {
 }
 
 impl TunTxSlot {
-    const fn new() -> Self {
-        Self { buffer: None }
-    }
+    const fn new() -> Self { Self { buffer: None } }
 }
 
 pub struct TunDevice(tun::Device);
 
 impl AsRawFd for TunDevice {
-    fn as_raw_fd(&self) -> RawFd {
-        self.0.as_raw_fd()
-    }
+    fn as_raw_fd(&self) -> RawFd { self.0.as_raw_fd() }
 }
 
 pub struct TokioIo {
@@ -333,9 +319,7 @@ impl PacketSink<'_> {
         self.send_udp_client_with_headroom(0, peer, source_ip, duplicate, priority, headroom, build)
     }
 
-    const fn request_udp_flush(&mut self) {
-        *self.urgent_udp_flush = true;
-    }
+    const fn request_udp_flush(&mut self) { *self.urgent_udp_flush = true; }
 
     #[inline]
     fn write_tun(&mut self, payload: &[u8]) -> bool {
@@ -435,14 +419,10 @@ impl PacketOutput for PacketSink<'_> {
         )
     }
 
-    fn request_udp_flush(&mut self) {
-        PacketSink::request_udp_flush(self);
-    }
+    fn request_udp_flush(&mut self) { PacketSink::request_udp_flush(self); }
 
     #[inline]
-    fn write_tun(&mut self, payload: &[u8]) -> bool {
-        PacketSink::write_tun(self, payload)
-    }
+    fn write_tun(&mut self, payload: &[u8]) -> bool { PacketSink::write_tun(self, payload) }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1024,33 +1004,19 @@ impl TokioIo {
         }
     }
 
-    pub const fn pending_udp_tx_len(&self) -> usize {
-        self.pending_udp_tx.len()
-    }
+    pub const fn pending_udp_tx_len(&self) -> usize { self.pending_udp_tx.len() }
 
-    pub const fn pending_tun_tx_len(&self) -> usize {
-        self.pending_tun_tx.len()
-    }
+    pub const fn pending_tun_tx_len(&self) -> usize { self.pending_tun_tx.len() }
 
-    fn front_pending_udp_tx(&self) -> Option<usize> {
-        self.pending_udp_tx.front().copied()
-    }
+    fn front_pending_udp_tx(&self) -> Option<usize> { self.pending_udp_tx.front().copied() }
 
-    fn front_pending_tun_tx(&self) -> Option<usize> {
-        self.pending_tun_tx.front().copied()
-    }
+    fn front_pending_tun_tx(&self) -> Option<usize> { self.pending_tun_tx.front().copied() }
 
-    fn pop_pending_udp_tx(&mut self) -> Option<usize> {
-        self.pending_udp_tx.pop_front()
-    }
+    fn pop_pending_udp_tx(&mut self) -> Option<usize> { self.pending_udp_tx.pop_front() }
 
-    fn pop_pending_tun_tx(&mut self) -> Option<usize> {
-        self.pending_tun_tx.pop_front()
-    }
+    fn pop_pending_tun_tx(&mut self) -> Option<usize> { self.pending_tun_tx.pop_front() }
 
-    pub fn take_tun_fatal(&mut self) -> bool {
-        std::mem::take(&mut self.tun_fatal)
-    }
+    pub fn take_tun_fatal(&mut self) -> bool { std::mem::take(&mut self.tun_fatal) }
 
     #[inline]
     pub const fn note_readiness_wakeup(&mut self) {

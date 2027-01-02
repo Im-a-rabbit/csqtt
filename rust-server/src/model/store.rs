@@ -145,9 +145,7 @@ impl<T: RowInner> Row<'_, T> {
 }
 
 impl<'a, T: RowInner> From<&'a T> for Row<'a, T> {
-    fn from(value: &'a T) -> Self {
-        Self::Ok(Cow::Borrowed(value))
-    }
+    fn from(value: &'a T) -> Self { Self::Ok(Cow::Borrowed(value)) }
 }
 
 impl<T: RowInner> redb::Value for Row<'_, T> {
@@ -161,9 +159,7 @@ impl<T: RowInner> redb::Value for Row<'_, T> {
     where
         Self: 'a;
 
-    fn fixed_width() -> Option<usize> {
-        None
-    }
+    fn fixed_width() -> Option<usize> { None }
 
     fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
     where
@@ -185,9 +181,7 @@ impl<T: RowInner> redb::Value for Row<'_, T> {
         }
     }
 
-    fn type_name() -> redb::TypeName {
-        redb::TypeName::new(T::TYPE_NAME)
-    }
+    fn type_name() -> redb::TypeName { redb::TypeName::new(T::TYPE_NAME) }
 }
 
 impl redb::Value for TrafficCounters {
@@ -201,9 +195,7 @@ impl redb::Value for TrafficCounters {
     where
         Self: 'a;
 
-    fn fixed_width() -> Option<usize> {
-        Some(16)
-    }
+    fn fixed_width() -> Option<usize> { Some(16) }
 
     fn from_bytes<'a>(data: &'a [u8]) -> Self::SelfType<'a>
     where
@@ -226,7 +218,5 @@ impl redb::Value for TrafficCounters {
         buf
     }
 
-    fn type_name() -> redb::TypeName {
-        redb::TypeName::new("csqtt::TrafficCounters")
-    }
+    fn type_name() -> redb::TypeName { redb::TypeName::new("csqtt::TrafficCounters") }
 }

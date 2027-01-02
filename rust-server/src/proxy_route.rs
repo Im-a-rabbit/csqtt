@@ -115,9 +115,7 @@ impl ProxyRoute {
         alive
     }
 
-    pub fn matches(&self, config: &LocalProxyProfile) -> bool {
-        self.config == *config
-    }
+    pub fn matches(&self, config: &LocalProxyProfile) -> bool { self.config == *config }
 
     pub fn stats_snapshot(&self) -> (usize, usize) {
         let stats = self.diagnostic_snapshot();
@@ -251,9 +249,7 @@ fn remove_tproxy_status_file(path: &Path) {
     let _ = std::fs::remove_file(tproxy_error_path(path));
 }
 
-fn tproxy_error_path(status_path: &Path) -> PathBuf {
-    status_path.with_extension("err")
-}
+fn tproxy_error_path(status_path: &Path) -> PathBuf { status_path.with_extension("err") }
 
 pub fn write_tproxy_child_error(status_path: &Path, error: &str) {
     let error = trim_tproxy_child_error(error);
@@ -544,9 +540,7 @@ async fn add_tproxy_shared_rules() -> Result<()> {
     Ok(())
 }
 
-fn tproxy_comment(port: u16) -> String {
-    format!("CSQTT_TPROXY:{port}")
-}
+fn tproxy_comment(port: u16) -> String { format!("CSQTT_TPROXY:{port}") }
 
 async fn tproxy_interception_present(port: u16) -> bool {
     let port_arg = port.to_string();

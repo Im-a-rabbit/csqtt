@@ -52,9 +52,7 @@ pub struct DtlsCertificate {
 const CERTIFICATE_COMMON_NAME: &str = "WebRTC";
 const CERTIFICATE_VALIDITY_DAYS: i64 = 30;
 
-fn dtls_rng() -> SystemRandom {
-    SystemRandom::new()
-}
+fn dtls_rng() -> SystemRandom { SystemRandom::new() }
 
 fn days_from_civil(year: i32, month: u32, day: u32) -> i64 {
     let year = if month <= 2 { year - 1 } else { year } as i64;
@@ -148,9 +146,7 @@ impl DtlsCertificate {
         Ok(Self { der, signing_key })
     }
 
-    pub fn der(&self) -> &[u8] {
-        &self.der
-    }
+    pub fn der(&self) -> &[u8] { &self.der }
 
     pub fn fingerprint_sha256(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
@@ -303,13 +299,9 @@ pub struct DtlsSrtpKeys {
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub fn is_dtls_packet(wire: &[u8]) -> bool {
-    !wire.is_empty() && (20..=63).contains(&wire[0])
-}
+pub fn is_dtls_packet(wire: &[u8]) -> bool { !wire.is_empty() && (20..=63).contains(&wire[0]) }
 
-pub fn is_srtp_packet(wire: &[u8]) -> bool {
-    !wire.is_empty() && (128..=191).contains(&wire[0])
-}
+pub fn is_srtp_packet(wire: &[u8]) -> bool { !wire.is_empty() && (128..=191).contains(&wire[0]) }
 
 pub fn is_stun_or_turn_packet(wire: &[u8]) -> bool {
     !wire.is_empty() && (wire[0] <= 3 || wire[0] == 0x40)
@@ -334,9 +326,7 @@ pub fn extract_client_hello_random(wire: &[u8]) -> Option<[u8; 32]> {
     None
 }
 
-pub fn is_client_hello(wire: &[u8]) -> bool {
-    extract_client_hello_random(wire).is_some()
-}
+pub fn is_client_hello(wire: &[u8]) -> bool { extract_client_hello_random(wire).is_some() }
 
 fn hmac_sha256(key: &[u8]) -> HmacSha256 {
     match HmacSha256::new_from_slice(key) {
@@ -682,9 +672,7 @@ impl RecordProtector {
         })
     }
 
-    pub fn epoch(&self) -> u16 {
-        self.epoch
-    }
+    pub fn epoch(&self) -> u16 { self.epoch }
 
     fn combined_sequence(epoch: u16, sequence: u64) -> u64 {
         ((epoch as u64) << 48) | (sequence & 0x0000_ffff_ffff_ffff)
@@ -824,9 +812,7 @@ impl RecordProtector {
         true
     }
 
-    pub fn close(&mut self) {
-        self.accepts_records = false;
-    }
+    pub fn close(&mut self) { self.accepts_records = false; }
 }
 
 #[derive(Clone, Default)]
@@ -836,22 +822,16 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
     pub fn push(&mut self, message: &[u8]) {
         self.hasher.update(message);
         self.messages.push(message.to_vec());
     }
 
-    pub fn hash(&self) -> [u8; 32] {
-        self.hasher.clone().finalize().into()
-    }
+    pub fn hash(&self) -> [u8; 32] { self.hasher.clone().finalize().into() }
 
-    pub fn messages(&self) -> &[Vec<u8>] {
-        &self.messages
-    }
+    pub fn messages(&self) -> &[Vec<u8>] { &self.messages }
 }
 
 struct PartialHandshake {
@@ -870,13 +850,9 @@ pub struct HandshakeReassembler {
 }
 
 impl HandshakeReassembler {
-    pub fn new() -> Self {
-        Self::default()
-    }
+    pub fn new() -> Self { Self::default() }
 
-    pub fn next_expected(&self) -> u16 {
-        self.next_expected
-    }
+    pub fn next_expected(&self) -> u16 { self.next_expected }
 
     pub fn feed(&mut self, payload: &[u8]) -> Result<()> {
         for message in parse_handshake_messages(payload)? {
@@ -1118,9 +1094,7 @@ fn decode_use_srtp(body: &[u8]) -> Result<Vec<u16>> {
     decode_u16_list(&body[..2 + declared])
 }
 
-fn parse_client_use_srtp(body: &[u8]) -> Result<Vec<u16>> {
-    decode_use_srtp(body)
-}
+fn parse_client_use_srtp(body: &[u8]) -> Result<Vec<u16>> { decode_use_srtp(body) }
 
 fn parse_server_use_srtp(body: &[u8]) -> Result<u16> {
     match decode_use_srtp(body)?.as_slice() {
@@ -1318,9 +1292,7 @@ impl ClientHello {
         self.extensions.iter().find(|e| e.ext_type == ext_type)
     }
 
-    pub fn has_extension(&self, ext_type: u16) -> bool {
-        self.extension(ext_type).is_some()
-    }
+    pub fn has_extension(&self, ext_type: u16) -> bool { self.extension(ext_type).is_some() }
 
     pub fn set_extension(&mut self, ext_type: u16, body: Vec<u8>) {
         match self.extensions.iter_mut().find(|e| e.ext_type == ext_type) {
@@ -1350,9 +1322,7 @@ impl ClientHello {
         decode_u16_list(&extension.body)
     }
 
-    pub fn client_random(&self) -> &[u8; 32] {
-        &self.random
-    }
+    pub fn client_random(&self) -> &[u8; 32] { &self.random }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1492,37 +1462,23 @@ impl DtlsClientHandshake {
         })
     }
 
-    pub fn state(&self) -> DtlsHandshakeState {
-        self.state
-    }
+    pub fn state(&self) -> DtlsHandshakeState { self.state }
 
-    pub fn is_connected(&self) -> bool {
-        self.state == DtlsHandshakeState::Connected
-    }
+    pub fn is_connected(&self) -> bool { self.state == DtlsHandshakeState::Connected }
 
     pub fn pin_fingerprint(&mut self, fingerprint: [u8; 32]) {
         self.pinned_fingerprint = Some(fingerprint);
     }
 
-    pub fn peer_fingerprint(&self) -> Option<[u8; 32]> {
-        self.peer_fingerprint
-    }
+    pub fn peer_fingerprint(&self) -> Option<[u8; 32]> { self.peer_fingerprint }
 
-    pub fn peer_certificate(&self) -> Option<&[u8]> {
-        self.peer_certificate.as_deref()
-    }
+    pub fn peer_certificate(&self) -> Option<&[u8]> { self.peer_certificate.as_deref() }
 
-    pub fn srtp_keys(&self) -> Option<&DtlsSrtpKeys> {
-        self.srtp_keys.as_ref()
-    }
+    pub fn srtp_keys(&self) -> Option<&DtlsSrtpKeys> { self.srtp_keys.as_ref() }
 
-    pub fn record_keys(&self) -> Option<&RecordKeys> {
-        self.record_keys.as_ref()
-    }
+    pub fn record_keys(&self) -> Option<&RecordKeys> { self.record_keys.as_ref() }
 
-    pub fn take_application_data(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.incoming)
-    }
+    pub fn take_application_data(&mut self) -> Vec<Vec<u8>> { std::mem::take(&mut self.incoming) }
 
     pub fn create_client_hello(&self, cookie: &[u8]) -> ClientHello {
         ClientHello {
@@ -2067,9 +2023,7 @@ pub struct DtlsServerHandshake {
 }
 
 impl DtlsServerHandshake {
-    pub fn new() -> Result<Self> {
-        Self::with_certificate(DtlsCertificate::generate()?)
-    }
+    pub fn new() -> Result<Self> { Self::with_certificate(DtlsCertificate::generate()?) }
 
     pub fn with_certificate(certificate: DtlsCertificate) -> Result<Self> {
         Ok(Self {
@@ -2095,29 +2049,17 @@ impl DtlsServerHandshake {
         })
     }
 
-    pub fn state(&self) -> DtlsHandshakeState {
-        self.state
-    }
+    pub fn state(&self) -> DtlsHandshakeState { self.state }
 
-    pub fn is_connected(&self) -> bool {
-        self.state == DtlsHandshakeState::Connected
-    }
+    pub fn is_connected(&self) -> bool { self.state == DtlsHandshakeState::Connected }
 
-    pub fn certificate(&self) -> &DtlsCertificate {
-        &self.certificate
-    }
+    pub fn certificate(&self) -> &DtlsCertificate { &self.certificate }
 
-    pub fn srtp_keys(&self) -> Option<&DtlsSrtpKeys> {
-        self.srtp_keys.as_ref()
-    }
+    pub fn srtp_keys(&self) -> Option<&DtlsSrtpKeys> { self.srtp_keys.as_ref() }
 
-    pub fn record_keys(&self) -> Option<&RecordKeys> {
-        self.record_keys.as_ref()
-    }
+    pub fn record_keys(&self) -> Option<&RecordKeys> { self.record_keys.as_ref() }
 
-    pub fn take_application_data(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.incoming)
-    }
+    pub fn take_application_data(&mut self) -> Vec<Vec<u8>> { std::mem::take(&mut self.incoming) }
 
     pub fn handle_datagram(&mut self, wire: &[u8]) -> Result<Option<Vec<u8>>> {
         self.handle_datagram_with_app_data(wire, None)
@@ -2515,9 +2457,7 @@ fn merge_flight(flight: &mut Option<Vec<u8>>, next: Vec<u8>) {
 mod tests {
     use super::*;
 
-    fn handshake_type_of(wire: &[u8]) -> u8 {
-        wire[DTLS_RECORD_HEADER_LEN]
-    }
+    fn handshake_type_of(wire: &[u8]) -> u8 { wire[DTLS_RECORD_HEADER_LEN] }
 
     fn record_fragment_range(wire: &[u8], index: usize) -> Option<std::ops::Range<usize>> {
         let mut offset = 0;

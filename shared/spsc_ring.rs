@@ -115,9 +115,7 @@ impl<T> SpscReceiver<T> {
     }
 
     #[inline(always)]
-    pub fn notifier(&self) -> Arc<Notify> {
-        self.ring.notify.clone()
-    }
+    pub fn notifier(&self) -> Arc<Notify> { self.ring.notify.clone() }
 
     #[inline(always)]
     pub fn rearm_notification(&self) -> bool {

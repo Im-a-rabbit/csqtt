@@ -28,6 +28,16 @@ const PASSWORD_LEN: usize = 16;
 const PASS_CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 pub const DEFAULT_AUTO_RESTART_INTERVAL_HOURS: u8 = 0;
 
+const fn inline_true() -> bool { true }
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes &T")]
+const fn is_true(v: &bool) -> bool { *v }
+
+const fn inline_default() -> u8 { DEFAULT_AUTO_RESTART_INTERVAL_HOURS }
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes &T")]
+const fn is_zero(v: &u8) -> bool { *v == 0 }
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -42,12 +52,8 @@ pub struct Settings {
     pub dns: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub dns_provider: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub auto_restart_interval_hours: Option<u8>,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub admin_id: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub bot_token: String,
+    #[serde(default = "inline_default", skip_serializing_if = "is_zero")]
+    pub auto_restart_interval_hours: u8,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub vk_access_token: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -56,8 +62,8 @@ pub struct Settings {
     pub main_routing_rule_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main_workers: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logging_active: Option<bool>,
+    #[serde(default = "inline_true", skip_serializing_if = "is_true")]
+    pub logging_active: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub active_profile_id: String,
 }
@@ -75,10 +81,6 @@ pub struct PasswordEntry {
     pub ip: String,
     pub expires_at: i64,
     pub traffic_counters: TrafficCounters,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub vk_hash: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    pub ports: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_deactivated: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -88,8 +90,6 @@ pub struct PasswordEntry {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vk_token_enabled: bool,
     pub dtls_port: u16,
-    pub wg_port: u16,
-    pub local_port: u16,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub group_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -184,7 +184,6 @@ pub struct Database {
     pub groups: BTreeMap<String, ClientGroup>,
     pub routing_rules: BTreeMap<String, RoutingRule>,
     pub proxy_profiles: IndexMap<String, LocalProxyProfile>,
-    pub web_sessions: BTreeMap<String, i64>,
 }
 
 impl Database {
@@ -273,7 +272,6 @@ impl Database {
             groups,
             routing_rules,
             proxy_profiles,
-            web_sessions: BTreeMap::new(),
         };
 
         db.normalize_profiles();
@@ -325,14 +323,12 @@ impl Database {
             .is_some()
     }
 
-    pub fn auto_restart_interval_hours(&self) -> u8 {
-        self.settings
-            .auto_restart_interval_hours
-            .unwrap_or(DEFAULT_AUTO_RESTART_INTERVAL_HOURS)
+    pub const fn auto_restart_interval_hours(&self) -> u8 {
+        self.settings.auto_restart_interval_hours
     }
 
     pub const fn set_auto_restart_interval_hours(&mut self, hours: u8) {
-        self.settings.auto_restart_interval_hours = Some(hours);
+        self.settings.auto_restart_interval_hours = hours;
     }
 
     fn repair_stale_password_bindings(&mut self) -> Vec<String> {
@@ -395,9 +391,7 @@ impl TrafficSnapshot {
         self.passwords.append(&mut newer.passwords);
     }
 
-    const fn is_empty(&self) -> bool {
-        self.main.is_none() && self.passwords.is_empty()
-    }
+    const fn is_empty(&self) -> bool { self.main.is_none() && self.passwords.is_empty() }
 }
 
 #[derive(Clone)]
@@ -462,9 +456,7 @@ impl PersistenceQueue {
         revision
     }
 
-    fn take_pending(&mut self) -> Option<(u64, PersistenceUpdate)> {
-        self.pending.pop_front()
-    }
+    fn take_pending(&mut self) -> Option<(u64, PersistenceUpdate)> { self.pending.pop_front() }
 
     const fn complete(&mut self, revision: u64, successful: bool) {
         if revision >= self.processed_revision {
@@ -673,9 +665,7 @@ pub fn secret_eq(left: &str, right: &str) -> bool {
     bool::from(left.as_bytes().ct_eq(right.as_bytes()))
 }
 
-pub fn secret_tag(secret: &str) -> String {
-    hex::encode(&Sha256::digest(secret.as_bytes())[..4])
-}
+pub fn secret_tag(secret: &str) -> String { hex::encode(&Sha256::digest(secret.as_bytes())[..4]) }
 
 pub fn random_token(size: usize) -> String {
     let mut data = vec![0u8; size];
@@ -1030,9 +1020,7 @@ mod tests {
     }
 
     impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+        fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
     }
 
     fn config() -> (String, LocalProxyProfile) {
@@ -1116,7 +1104,7 @@ mod tests {
 
         let database = Database {
             settings: Settings {
-                auto_restart_interval_hours: None,
+                auto_restart_interval_hours: 0,
                 ..Settings::default()
             },
             ..Database::default()
@@ -1580,7 +1568,7 @@ mod tests {
                 dns_provider: "custom".to_owned(),
                 vk_access_token: "vk1.token".to_owned(),
                 vk_hashes: "hash1".to_owned(),
-                logging_active: Some(true),
+                logging_active: true,
                 active_profile_id: "profile-b".to_owned(),
                 ..Settings::default()
             },
@@ -1667,9 +1655,9 @@ mod tests {
             database.settings.vk_access_token
         );
         assert_eq!(restored.settings.vk_hashes, database.settings.vk_hashes);
-        assert_eq!(restored.settings.auto_restart_interval_hours, Some(12));
+        assert_eq!(restored.settings.auto_restart_interval_hours, 12);
         assert_eq!(restored.settings.main_workers, Some(10));
-        assert_eq!(restored.settings.logging_active, Some(true));
+        assert!(restored.settings.logging_active);
         assert_eq!(
             restored.main_traffic_counters,
             database.main_traffic_counters

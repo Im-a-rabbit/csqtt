@@ -177,9 +177,7 @@ impl DeviceQuotaRegistry {
         })
     }
 
-    fn reset_capacity(&self) {
-        self.capacity.reset();
-    }
+    fn reset_capacity(&self) { self.capacity.reset(); }
 
     fn release_runtime_state(&self) {
         self.capacity.reset();
@@ -197,13 +195,9 @@ impl DeviceQuotaRegistry {
         evictions.shrink_to_fit();
     }
 
-    fn limits(&self) -> (usize, usize) {
-        self.capacity.limits()
-    }
+    fn limits(&self) -> (usize, usize) { self.capacity.limits() }
 
-    fn try_expand_capacity(&self) -> bool {
-        self.capacity.try_expand()
-    }
+    fn try_expand_capacity(&self) -> bool { self.capacity.try_expand() }
 
     fn activate_tunnel_ip(&self, tun_ip: Ipv4Addr) {
         self.by_ip
@@ -413,13 +407,9 @@ struct TcpQuotaLease {
 }
 
 impl TcpQuotaLease {
-    fn cancel(&self) -> CancellationToken {
-        self.quota.cancel.clone()
-    }
+    fn cancel(&self) -> CancellationToken { self.quota.cancel.clone() }
 
-    fn session_cancel(&self) -> CancellationToken {
-        self.session_cancel.clone()
-    }
+    fn session_cancel(&self) -> CancellationToken { self.session_cancel.clone() }
 }
 
 impl Drop for TcpQuotaLease {
@@ -452,13 +442,9 @@ struct UdpQuotaLease {
 }
 
 impl UdpQuotaLease {
-    fn quota(&self) -> Arc<DeviceQuota> {
-        self.quota.clone()
-    }
+    fn quota(&self) -> Arc<DeviceQuota> { self.quota.clone() }
 
-    fn cancel(&self) -> CancellationToken {
-        self.quota.cancel.child_token()
-    }
+    fn cancel(&self) -> CancellationToken { self.quota.cancel.child_token() }
 }
 
 impl Drop for UdpQuotaLease {
@@ -606,9 +592,7 @@ impl ProxyBufferPool {
         })
     }
 
-    async fn wait_available(&self) {
-        self.wake.notified().await;
-    }
+    async fn wait_available(&self) { self.wake.notified().await; }
 
     fn acquire_tcp(self: &Arc<Self>) -> Option<ProxyBufferLease> {
         self.tcp.acquire().map(|buffer| ProxyBufferLease {
@@ -693,9 +677,7 @@ struct ProxyBufferLease {
 }
 
 impl ProxyBufferLease {
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.buffer.as_deref_mut().unwrap_or_default()
-    }
+    fn as_mut_slice(&mut self) -> &mut [u8] { self.buffer.as_deref_mut().unwrap_or_default() }
 }
 
 impl Drop for ProxyBufferLease {
@@ -746,9 +728,7 @@ impl OpeningBufferPool {
         drop(storage);
     }
 
-    fn allocated_bytes(&self) -> usize {
-        self.allocated_bytes.load(Ordering::Acquire)
-    }
+    fn allocated_bytes(&self) -> usize { self.allocated_bytes.load(Ordering::Acquire) }
 }
 
 struct OpeningBufferLease {
@@ -757,9 +737,7 @@ struct OpeningBufferLease {
 }
 
 impl OpeningBufferLease {
-    fn as_mut_slice(&mut self) -> &mut [u8] {
-        self.storage.as_deref_mut().unwrap_or_default()
-    }
+    fn as_mut_slice(&mut self) -> &mut [u8] { self.storage.as_deref_mut().unwrap_or_default() }
 
     // fn as_slice(&self) -> &[u8] {
     //     self.storage.as_deref().unwrap_or_default()
@@ -967,9 +945,7 @@ impl TproxyStats {
     }
 }
 
-pub const fn tproxy_port(runtime_id: u64) -> u16 {
-    TPROXY_BASE_PORT + (runtime_id % 50_000) as u16
-}
+pub const fn tproxy_port(runtime_id: u64) -> u16 { TPROXY_BASE_PORT + (runtime_id % 50_000) as u16 }
 
 pub use linux::{bind_sockets, run};
 
@@ -1213,9 +1189,7 @@ mod linux {
     struct TcpActiveGuard(Arc<super::TproxyStats>);
 
     impl Drop for TcpActiveGuard {
-        fn drop(&mut self) {
-            self.0.tcp_finished();
-        }
+        fn drop(&mut self) { self.0.tcp_finished(); }
     }
 
     pub const fn session_expired(last_ms: i64, start_ms: i64, now_ms: i64) -> bool {
@@ -1398,9 +1372,7 @@ mod linux {
     }
 
     impl AsRawFd for UdpTproxy {
-        fn as_raw_fd(&self) -> RawFd {
-            self.socket.as_raw_fd()
-        }
+        fn as_raw_fd(&self) -> RawFd { self.socket.as_raw_fd() }
     }
 
     fn allowed_client(client: SocketAddrV4) -> bool {
@@ -1703,9 +1675,7 @@ mod linux {
     }
 
     impl OpeningDatagram {
-        fn payload(&mut self) -> &mut [u8] {
-            self.buffer.as_mut_slice()
-        }
+        fn payload(&mut self) -> &mut [u8] { self.buffer.as_mut_slice() }
     }
 
     #[derive(Default)]
@@ -1828,9 +1798,7 @@ mod linux {
             }
         }
 
-        fn touch(&self) {
-            self.last_seen.store(now_ms(), Ordering::Relaxed);
-        }
+        fn touch(&self) { self.last_seen.store(now_ms(), Ordering::Relaxed); }
 
         fn idle(&self) -> bool {
             now_ms().saturating_sub(self.last_seen.load(Ordering::Relaxed))

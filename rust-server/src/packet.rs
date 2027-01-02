@@ -11,9 +11,7 @@ pub const TUN_TX_SLOTS: usize = 512;
 pub const TUN_MTU: u16 = 1500;
 const PACKET_POOL_RETAINED_MAX: usize = 1536;
 
-pub const fn packet_pool_size() -> usize {
-    UDP_TX_SLOTS + TUN_TX_SLOTS
-}
+pub const fn packet_pool_size() -> usize { UDP_TX_SLOTS + TUN_TX_SLOTS }
 
 pub struct PacketPool {
     free: Vec<BytesMut>,
@@ -82,17 +80,11 @@ pub struct PacketBuf {
 }
 
 impl PacketBuf {
-    pub const fn len(&self) -> usize {
-        self.len
-    }
+    pub const fn len(&self) -> usize { self.len }
 
-    pub fn as_slice(&self) -> &[u8] {
-        &self.storage[..self.len]
-    }
+    pub fn as_slice(&self) -> &[u8] { &self.storage[..self.len] }
 
-    pub fn storage_mut(&mut self) -> &mut [u8] {
-        &mut self.storage[..]
-    }
+    pub fn storage_mut(&mut self) -> &mut [u8] { &mut self.storage[..] }
 
     pub const fn set_len(&mut self, len: usize) -> bool {
         if len > PACKET_CAPACITY {
@@ -111,9 +103,7 @@ impl PacketBuf {
         true
     }
 
-    pub fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.storage.as_mut_ptr()
-    }
+    pub fn as_mut_ptr(&mut self) -> *mut u8 { self.storage.as_mut_ptr() }
 }
 
 pub struct PacketBuffer {
@@ -130,17 +120,11 @@ impl PacketBuffer {
     }
 
     #[expect(clippy::unused_self)]
-    pub const fn capacity(&self) -> usize {
-        PACKET_CAPACITY
-    }
+    pub const fn capacity(&self) -> usize { PACKET_CAPACITY }
 
-    pub fn as_slice(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
+    pub fn as_slice(&self) -> &[u8] { &self.bytes[..self.len] }
 
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.bytes[..self.len]
-    }
+    pub fn as_mut_slice(&mut self) -> &mut [u8] { &mut self.bytes[..self.len] }
 
     pub const fn set_len(&mut self, len: usize) -> bool {
         if len > PACKET_CAPACITY {
@@ -159,15 +143,11 @@ impl PacketBuffer {
         true
     }
 
-    pub const fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.bytes.as_mut_ptr()
-    }
+    pub const fn as_mut_ptr(&mut self) -> *mut u8 { self.bytes.as_mut_ptr() }
 }
 
 impl Default for PacketBuffer {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 pub const fn extract_dst_ipv4(packet: &[u8]) -> Option<[u8; 4]> {

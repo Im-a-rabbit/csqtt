@@ -6,13 +6,9 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: snmalloc_rs::SnMalloc = snmalloc_rs::SnMalloc;
 
-const fn allocator_name() -> &'static str {
-    "snmalloc"
-}
+const fn allocator_name() -> &'static str { "snmalloc" }
 
-const fn collect_allocator_thread_heap() -> bool {
-    false
-}
+const fn collect_allocator_thread_heap() -> bool { false }
 
 const WIRE_PROTOCOL_REVISION: &str = "CSQTT-WIRE-3";
 const DEFAULT_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 46000);
@@ -202,14 +198,6 @@ struct ArgsInner {
     )]
     web_secret_path: String,
 
-    #[arg(
-        long,
-        env = "CSQTT_SECURE_COOKIE",
-        hide_env = true,
-        help = "Issue cookies only over HTTPS"
-    )]
-    secure_cookie: bool,
-
     #[arg(long, hide = true)]
     tproxy_child: bool,
 
@@ -232,7 +220,6 @@ struct App {
     web_pass: String,
     web_secret_path: String,
     public_ip: Arc<RwLock<String>>,
-    _secure_cookie: bool,
     sessions: DashMap<u64, Arc<Session>>,
     password_epochs: DashMap<String, Arc<protocol::PasswordEpochSlot>>,
     web_sessions: DashMap<String, i64>,
@@ -309,9 +296,7 @@ impl ServiceAction {
 }
 
 impl std::fmt::Display for ServiceAction {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.as_str().fmt(f)
-    }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.as_str().fmt(f) }
 }
 
 fn service_manager(action: ServiceAction) -> Result<()> {
@@ -404,9 +389,6 @@ async fn async_main(args: ArgsInner) -> Result<()> {
 
     let database = open_database(&args.config_dir)?;
     let mut db = Database::load(&database)?;
-    db.settings.admin_id.clear();
-    db.settings.bot_token.clear();
-    db.web_sessions.clear();
 
     let overrides_path = args.config_dir.join("deploy-overrides.json");
     let deploy_overrides_present = overrides_path.exists();
@@ -472,7 +454,7 @@ async fn async_main(args: ArgsInner) -> Result<()> {
 
     let web_sessions = DashMap::new();
 
-    let logging_active_val = db.settings.logging_active.unwrap_or(true);
+    let logging_active_val = db.settings.logging_active;
     let (auto_restart_interval_tx, auto_restart_interval_rx) =
         tokio::sync::watch::channel(db.auto_restart_interval_hours());
     let startup_main_password = db.settings.main_password.clone();
@@ -490,7 +472,6 @@ async fn async_main(args: ArgsInner) -> Result<()> {
         web_pass,
         web_secret_path: args.web_secret_path.trim().trim_matches('/').to_string(),
         public_ip: public_ip_arc.clone(),
-        _secure_cookie: args.secure_cookie,
         sessions: DashMap::new(),
         password_epochs: DashMap::new(),
         web_sessions,

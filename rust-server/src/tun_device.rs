@@ -315,9 +315,7 @@ impl ClientRoute {
         self.endpoints.get(idx).copied()
     }
 
-    const fn is_empty(&self) -> bool {
-        self.endpoints.is_empty()
-    }
+    const fn is_empty(&self) -> bool { self.endpoints.is_empty() }
 }
 
 pub struct RouteTable {
@@ -412,9 +410,7 @@ impl RouteTable {
             .map_or(0, |group| group.endpoints.len())
     }
 
-    pub const fn active_client_count(&self) -> usize {
-        self.active_groups
-    }
+    pub const fn active_client_count(&self) -> usize { self.active_groups }
 
     pub fn select_packet(
         &mut self,
@@ -452,27 +448,21 @@ impl RouteTable {
 }
 
 impl Default for RouteTable {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 fn route_index(ip: [u8; 4]) -> Option<usize> {
     (ip[..3] == SUBNET_PREFIX).then_some(ip[3] as usize)
 }
 
-pub fn parse_ipv4(value: &str) -> Option<[u8; 4]> {
-    Some(value.parse::<Ipv4Addr>().ok()?.octets())
-}
+pub fn parse_ipv4(value: &str) -> Option<[u8; 4]> { Some(value.parse::<Ipv4Addr>().ok()?.octets()) }
 
 #[cfg(test)]
 mod tests {
     #![expect(clippy::cast_possible_truncation)]
     use super::*;
 
-    fn ip(last: u8) -> [u8; 4] {
-        [10, 66, 67, last]
-    }
+    fn ip(last: u8) -> [u8; 4] { [10, 66, 67, last] }
 
     #[test]
     fn route_table_supports_all_stream_scales() {

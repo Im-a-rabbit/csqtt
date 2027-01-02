@@ -111,13 +111,9 @@ fn record_dpi(frame: DpiFrame) {
     let _ = DPI_BROADCAST.send(frame);
 }
 
-pub fn epoch_snapshot_len() -> usize {
-    ENGINE_EPOCHS_GAUGE.load(Ordering::Relaxed) as usize
-}
+pub fn epoch_snapshot_len() -> usize { ENGINE_EPOCHS_GAUGE.load(Ordering::Relaxed) as usize }
 
-pub fn dpi_ring_len() -> usize {
-    DPI_RING.read().map_or(0, |ring| ring.len())
-}
+pub fn dpi_ring_len() -> usize { DPI_RING.read().map_or(0, |ring| ring.len()) }
 
 fn hex_and_ascii_dump(data: &[u8]) -> String {
     let limit = data.len().min(64);
@@ -198,9 +194,7 @@ fn should_record_dpi(
     false
 }
 
-fn pad_tunconf(base: &str) -> String {
-    base.to_owned()
-}
+fn pad_tunconf(base: &str) -> String { base.to_owned() }
 
 fn display_control_payload(plain: &[u8]) -> String {
     let text = String::from_utf8_lossy(plain);
@@ -598,9 +592,7 @@ impl SyscallsClient {
 }
 
 impl Drop for SyscallsClient {
-    fn drop(&mut self) {
-        SYSCALLS_CLIENTS.fetch_sub(1, Ordering::AcqRel);
-    }
+    fn drop(&mut self) { SYSCALLS_CLIENTS.fetch_sub(1, Ordering::AcqRel); }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -705,9 +697,7 @@ impl StreamDebugMetrics {
     // }
 
     #[cfg(feature = "diagnostics")]
-    fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
+    fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
 
     #[cfg(feature = "diagnostics")]
     fn publish(&self, up_bytes: u64, down_bytes: u64, up_packets: u64, down_packets: u64) {
@@ -842,9 +832,7 @@ struct EndpointKey {
 }
 
 impl EndpointKey {
-    const fn new(peer: SocketAddr, local_ip: Option<IpAddr>) -> Self {
-        Self { peer, local_ip }
-    }
+    const fn new(peer: SocketAddr, local_ip: Option<IpAddr>) -> Self { Self { peer, local_ip } }
 }
 
 const fn dtls_state_label(state: crate::dtls::DtlsHandshakeState) -> &'static str {
@@ -1242,9 +1230,7 @@ struct RangePair {
 }
 
 impl RangePair {
-    fn get<'a>(&self, packet: &'a [u8]) -> &'a [u8] {
-        &packet[self.start..self.end]
-    }
+    fn get<'a>(&self, packet: &'a [u8]) -> &'a [u8] { &packet[self.start..self.end] }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

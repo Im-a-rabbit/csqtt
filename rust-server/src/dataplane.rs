@@ -128,9 +128,7 @@ pub struct DataplaneRuntime<C> {
 }
 
 impl<C: Send + 'static> DataplaneRuntime<C> {
-    pub(crate) fn handle(&self) -> DataplaneHandle<C> {
-        self.handle.clone()
-    }
+    pub(crate) fn handle(&self) -> DataplaneHandle<C> { self.handle.clone() }
 
     pub(crate) fn status_receiver(&self) -> tokio::sync::watch::Receiver<Option<String>> {
         self.status.clone()

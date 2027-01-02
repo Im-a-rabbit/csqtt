@@ -110,9 +110,7 @@ pub struct Reassembler {
 }
 
 impl Default for Reassembler {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 impl Reassembler {
@@ -249,9 +247,7 @@ pub struct ShardedReassembler {
 }
 
 impl Default for ShardedReassembler {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 #[allow(dead_code)]
